@@ -47,6 +47,8 @@ enum {
 	kSurfaceMethodRemoveValue       = 11,
 	kSurfaceMethodBindAccel         = 12,
 	kSurfaceMethodInit              = 13,
+	kSurfaceMethodSetNotify         = 17,
+	kSurfaceMethodUnsetNotify       = 18,
 	kSurfaceMethodLog               = 19,
 	kSurfaceMethodSetPurgeable      = 20,
 	kSurfaceMethodSetOwnership      = 21,
@@ -612,15 +614,6 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 			}
 			bpr = (uint32_t) row;
 		}
-	} else if (parent == NULL && wrapped == NULL && planeCount == 0 && (bpr & (MINISURF_ROW_ALIGN - 1)) != 0) {
-		/* Metal requires 64-byte row alignment when importing IOSurfaces as textures (e.g. 1320*4 = 5280 -> 5312). */
-		uint64_t row = alignUp(bpr, MINISURF_ROW_ALIGN);
-
-		if (row > MINISURF_MAX_ALLOC) {
-			s->release();
-			return NULL;
-		}
-		bpr = (uint32_t) row;
 	}
 	if (planeCount == 0) {
 		needed = (uint64_t) bpr * (((uint64_t) height + eh - 1) / eh);
@@ -773,6 +766,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 	}
 	s->sid = sid;
 	s->holders = 1;
+	s->useParent = parent;
+	if (parent != NULL) {
+		parent->holders++;
+	}
 	info->sid = sid;
 	info->traceID = sid;
 	gSurfaceTable[sid] = s;                 /* the table owns the object until the last holder goes */
@@ -803,13 +800,14 @@ surfaceHold(MiniIOSurface * s)
 static void
 surfaceUnhold(MiniIOSurface * s)
 {
-	if (--s->holders != 0) {
-		return;
+	while (s != NULL && --s->holders == 0) {
+		MiniIOSurface * parent = s->useParent;
+		gSurfaceTable[s->sid] = NULL;
+		gSurfaceCount--;
+		gSurfaceBytes -= s->backing == NULL ? s->info.allocSize : 0;
+		s->release();
+		s = parent;
 	}
-	gSurfaceTable[s->sid] = NULL;
-	gSurfaceCount--;
-	gSurfaceBytes -= s->backing == NULL ? s->info.allocSize : 0;
-	s->release();
 }
 
 MiniIOSurface *
@@ -968,10 +966,14 @@ class IOSurfaceRootUserClient : public IOUserClient
 	OSArray *                       fCoreVideoBridgedKeys;
 	IOMemoryMap *                   fSharedEventMap;
 	struct minisurf_event_listener * fEventListeners;
+	bool                            fClosing;
 	IOExternalTrap                  fTraps[kSurfaceTrapCount];
 
 	struct minisurf_client_ref * findRef(uint32_t sid, bool detached);
 	struct minisurf_client_ref * addRef(MiniIOSurface * surface, IOReturn * error);
+	IOReturn methodSurfaceNotify(IOExternalMethodArguments * args, bool add);
+	static void deliverZeroUses(void);
+	void closeSurfaceRefs(void);
 	void dropRef(struct minisurf_client_ref * ref);
 	IOReturn returnSurface(struct minisurf_client_ref * ref, bool known, IOExternalMethodArguments * args);
 	IOMemoryMap * ensureSharedEventMap(void);
@@ -1061,15 +1063,13 @@ IOSurfaceRootUserClient::start(IOService * provider)
 	return true;
 }
 
+#include "MiniIOSurfaceNotifier.inc"
+
 IOReturn
 IOSurfaceRootUserClient::clientClose(void)
 {
 	dropEventListeners(0, true);
-	IOLockLock(gSurfaceLock);
-	while (fRefCount != 0) {
-		dropRef(&fRefs[fRefCount - 1]);
-	}
-	IOLockUnlock(gSurfaceLock);
+	closeSurfaceRefs();
 	if (!isInactive()) {
 		terminate();
 	}
@@ -1081,14 +1081,10 @@ IOSurfaceRootUserClient::free(void)
 {
 	dropEventListeners(0, true);
 	OSSafeReleaseNULL(fSharedEventMap);
+	if (gSurfaceLock != NULL) {
+		closeSurfaceRefs();
+	}
 	if (fRefs != NULL) {
-		if (gSurfaceLock != NULL) {
-			IOLockLock(gSurfaceLock);
-			while (fRefCount != 0) {
-				dropRef(&fRefs[fRefCount - 1]);
-			}
-			IOLockUnlock(gSurfaceLock);
-		}
 		IODelete(fRefs, struct minisurf_client_ref, fRefCapacity);
 		fRefs = NULL;
 	}
@@ -1114,6 +1110,10 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface, IOReturn * error)
 	struct minisurf_client_ref * ref;
 	IOMemoryMap * map, * pixelMap = NULL;
 
+	if (fClosing) {
+		*error = kIOReturnNotOpen;
+		return NULL;
+	}
 	minisurf_abi abi = fABI == MINISURF_UNCLAIMED ? MINISURF_ABI16 : fABI;
 	*error = kIOReturnUnsupported;
 	if (!minisurfCanMap(surface->sharedABI, abi)) {
@@ -1172,9 +1172,10 @@ IOSurfaceRootUserClient::dropRef(struct minisurf_client_ref * ref)
 	MiniIOSurface * s = ref->surface;
 
 	for (unsigned c = 0; c < 2; c++) {
-		s->useCount[c] -= ref->use[c];
+		if (ref->use[c] != 0) {
+			changeSurfaceUse(s, c, -1);
+		}
 	}
-	s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
 	OSSafeReleaseNULL(ref->map);
 	OSSafeReleaseNULL(ref->pixelMap);
 	*ref = fRefs[--fRefCount];

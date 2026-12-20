@@ -44,10 +44,62 @@ struct RowJob {
 	uint32_t        drawWork;       /* upper bound on rows needing pixel work in drawRows() */
 	bool            filter, unscaled, allDirty, hashPhase, hashKnown, dpuScaleCopy, dpuScaleWhole;
 	int32_t         hashFirst[8], hashLast[8], hashCount[8];
+	uint64_t        shareTime[8], topTime;  /* (fb_src_tl) each share's drawing, the presenter's rows to the island's bottom */
+	uint32_t        shareCpu[8], topRows;
 };
 
+/*
+ * (fb_src_tl) The clock of the processor this runs on, in MHz: a chain of dependent adds, one a
+ * cycle, timed. Some ten microseconds; 0 where it cannot tell.
+ */
+static uint32_t
+fb_clock_mhz(void)
+{
+#if defined(__aarch64__)
+	uint64_t x = 0, began = mach_absolute_time(), ns;
+
+	for (unsigned i = 0; i < 2048; i++) {
+		__asm__ volatile ("add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\t"
+		    "add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\t"
+		    "add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\t"
+		    "add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1" : "+r" (x));
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	return ns != 0 ? (uint32_t) (2048ULL * 16 * 1000 / ns) : 0;
+#else
+	return 0;
+#endif
+}
+
+/*
+ * The panel's buffers are write-combined: a read of one waits for the writes before it to drain
+ * and then goes to memory, about a microsecond a pixel. The island's mask darkens what is under it,
+ * so a row of the island is made in `islandRow` (a panel row of ordinary memory, this drawer's own),
+ * masked there and copied out once. Without one it is masked where it lies, as it was: 362x106
+ * pixels read back cost 20 to 30 ms a frame whenever those rows changed (g37f).
+ */
+static inline void
+fb_draw_span(const uint32_t * from, uint32_t * __restrict dst, const uint32_t * column,
+    const uint16_t * weight, int32_t x0, int32_t x1, uint32_t sw, bool filter, bool is_l10r)
+{
+	if (x1 <= x0) {
+		return;
+	}
+	if (filter && !is_l10r) {
+		scaleRow(from, dst, column + x0, weight + x0, (uint32_t) (x1 - x0), sw);
+	} else if (is_l10r) {
+		for (int32_t x = x0; x < x1; x++) {
+			dst[x - x0] = l10r_to_bgra(from[column[x]]);
+		}
+	} else {
+		for (int32_t x = x0; x < x1; x++) {
+			dst[x - x0] = from[column[x]];
+		}
+	}
+}
+
 void
-IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
+IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * islandRow)
 {
 	const uint8_t * pixels = job->pixels;
 	uint32_t stride = job->stride;
@@ -55,15 +107,19 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 	bool is_l10r = job->pixelFormat == FOURCC('l', '1', '0', 'r');
+	struct fb_pixel_mirror * mirror = overlayMirror();
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
-		uint32_t * to;
+		uint32_t * to, * out;
 
 		if (y < 0 || (uint32_t) y >= fPanelHeight) {
 			continue;
 		}
 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+		bool island_row = fSingleLayer && islandRow != NULL && (uint32_t) (y - fIsland.y0) < (uint32_t) fIsland.h;
+		bool overlay_row = mirror != NULL && (uint32_t) (y - mirror->y0) < mirror->height;
+		out = island_row ? islandRow : to;
 		if (job->unscaled) {
 			int32_t r = y - py0;
 
@@ -72,16 +128,42 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				continue;
 			}
 			/* not scaled at all */
+			const uint32_t * srcRow = (const uint32_t *) (pixels + (size_t) (sy + r) * stride) + sx;
 			if (is_l10r) {
-				const uint32_t * srcRow = (const uint32_t *) (pixels + (size_t) (sy + r) * stride) + sx;
-				for (int32_t x = 0; x < sw; x++) {
-					to[px0 + x] = l10r_to_bgra(srcRow[x]);
+				if (out == to && overlay_row) {
+					int32_t mx0 = px0 > mirror->x0 ? px0 : mirror->x0;
+					int32_t mx1 = px0 + sw < mirror->x0 + (int32_t) mirror->width ?
+					    px0 + sw : mirror->x0 + (int32_t) mirror->width;
+					uint32_t * mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width;
+
+					for (int32_t x = 0; x < sw; x++) {
+						uint32_t px = l10r_to_bgra(srcRow[x]);
+						int32_t dx = px0 + x;
+
+						to[dx] = px;
+						if (dx >= mx0 && dx < mx1) {
+							mrow[dx - mirror->x0] = px;
+						}
+					}
+				} else {
+					for (int32_t x = 0; x < sw; x++) {
+						out[px0 + x] = l10r_to_bgra(srcRow[x]);
+					}
 				}
 			} else {
-				memcpy(to + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);
+				memcpy(out + px0, srcRow, (size_t) sw * 4);
+				if (out == to && overlay_row) {
+					fb_pixel_mirror_row(mirror, y, srcRow, px0, (uint32_t) sw);
+				}
 			}
 			if (fSingleLayer) {
-				fb_island_row(&fIsland, y, to, false);
+				fb_island_row(&fIsland, y, out, false);
+			}
+			if (out != to) {
+				if (overlay_row) {
+					fb_pixel_mirror_row(mirror, y, out + px0, px0, (uint32_t) sw);
+				}
+				memcpy(to + px0, out + px0, (size_t) sw * 4);
 			}
 			continue;
 		}
@@ -132,20 +214,34 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				}
 			}
 		}
-		if (filter && !is_l10r) {
-			scaleRow(from, to + cx0, fColumn + cx0, fColumnWeight + cx0, (uint32_t) (cx1 - cx0), (uint32_t) sw);
-		} else if (is_l10r) {
-			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = l10r_to_bgra(from[fColumn[x]]);
+		if (out == to && overlay_row) {
+			int32_t mx0 = cx0 > mirror->x0 ? cx0 : mirror->x0;
+			int32_t mx1 = cx1 < mirror->x0 + (int32_t) mirror->width ?
+			    cx1 : mirror->x0 + (int32_t) mirror->width;
+
+			if (mx0 < mx1) {
+				uint32_t * mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width +
+				    (uint32_t) (mx0 - mirror->x0);
+
+				fb_draw_span(from, to + cx0, fColumn, fColumnWeight, cx0, mx0, (uint32_t) sw, filter, is_l10r);
+				fb_draw_span(from, mrow, fColumn, fColumnWeight, mx0, mx1, (uint32_t) sw, filter, is_l10r);
+				memcpy(to + mx0, mrow, (size_t) (mx1 - mx0) * 4);
+				fb_draw_span(from, to + mx1, fColumn, fColumnWeight, mx1, cx1, (uint32_t) sw, filter, is_l10r);
+			} else {
+				fb_draw_span(from, to + cx0, fColumn, fColumnWeight, cx0, cx1, (uint32_t) sw, filter, is_l10r);
 			}
 		} else {
-			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
-			}
+			fb_draw_span(from, out + cx0, fColumn, fColumnWeight, cx0, cx1, (uint32_t) sw, filter, is_l10r);
 		}
 		/* the frame is this one layer: the row is final, and black in the island (several: islandPanel()) */
 		if (fSingleLayer) {
-			fb_island_row(&fIsland, y, to, false);
+			fb_island_row(&fIsland, y, out, false);
+		}
+		if (out != to) {
+			if (overlay_row) {
+				fb_pixel_mirror_row(mirror, y, out + cx0, cx0, (uint32_t) (cx1 - cx0));
+			}
+			memcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);
 		}
 	}
 }
@@ -204,6 +300,37 @@ IOMobileFramebuffer::islandPanel(void)
 	fIslandFresh = false;
 }
 
+/* A scanout slot can lag by more than one frame; include every row changed since its last copy. */
+void
+IOMobileFramebuffer::copyDpuRows(const RowJob * job, int32_t y, int32_t end)
+{
+	while (y < end) {
+		while (y < end && !job->allDirty && fRowChanged[y] <= job->bufferSeq) {
+			y++;
+		}
+		int32_t first = y;
+		if (job->allDirty) {
+			y = end;
+		} else {
+			while (y < end && fRowChanged[y] > job->bufferSeq) {
+				y++;
+			}
+		}
+		dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
+		    job->sx, job->sy, first, y, job->dpuScaleWhole);
+		/* Partial coverage at the island edge must be applied only to freshly copied pixels. */
+		int32_t r = first > fIslandCopy.y0 ? first : fIslandCopy.y0;
+		bool is_l10r = job->pixelFormat == FOURCC('l', '1', '0', 'r');
+		for (; r < y && r < fIslandCopy.y0 + fIslandCopy.h; r++) {
+			const uint32_t * src_row = (const uint32_t *) (const void *)
+			    (job->pixels + (size_t) (job->sy + r) * job->stride) + job->sx;
+			fb_island_row_src(&fIslandCopy, r,
+			    (uint32_t *) (void *) (job->dstBase + (size_t) r * job->copyStride),
+			    src_row, is_l10r);
+		}
+	}
+}
+
 /* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */
 void
 IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
@@ -231,16 +358,19 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		if (job->hashPhase) {
 			fb->hashRows((RowJob *) job, index + 1, fb->fThreads);
 		} else {
+			uint64_t began = mach_absolute_time();
+
 			rows = job->by1 - job->by0;
 			y0 = job->by0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
 			y1 = job->by0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
 			if (job->dpuScaleCopy) {
-				dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
-				    job->sx, job->sy, y0, y1, job->dpuScaleWhole);
+				fb->copyDpuRows(job, y0, y1);
 			} else {
 				blend = fb->fHelperBlend[index];
-				fb->drawRows(job, y0, y1, blend);
+				fb->drawRows(job, y0, y1, blend, fb->fIslandRow[index + 1]);
 			}
+			((RowJob *) job)->shareTime[index + 1] = mach_absolute_time() - began;
+			((RowJob *) job)->shareCpu[index + 1] = (uint32_t) cpu_number();
 		}
 		IOLockLock(fb->fHelperLock);
 		fb->fHelpersBusy--;
@@ -355,7 +485,9 @@ IOMobileFramebuffer::hashRows(RowJob * job, unsigned share, unsigned shares)
 bool
 IOMobileFramebuffer::dirtyBand(RowJob * job)
 {
-	int32_t geometry[8] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1 };
+	// Identical source words can produce different scanout pixels after a format change.
+	int32_t geometry[10] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1,
+	    static_cast<int32_t>(job->pixelFormat), static_cast<int32_t>(job->copyStride) };
 	int32_t first = -1, last = -1, changed = 0;
 	int64_t span = job->py1 - job->py0;
 	uint64_t now = mach_absolute_time(), gap;
@@ -492,12 +624,21 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 	fHelperGeneration++;
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
+	uint64_t began = mach_absolute_time();
 	if (job->dpuScaleCopy) {
-		dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
-		    job->sx, job->sy, y0, y1, job->dpuScaleWhole);
+		copyDpuRows(job, y0, y1);
 	} else {
-		drawRows(job, y0, y1, blendRow);
+		/* (in two, timed apart: the rows down to the island's bottom are the only ones the island reads back) */
+		int32_t top = fIsland.h != 0 ? fIsland.y0 + fIsland.h : y0;
+
+		top = top < y0 ? y0 : top > y1 ? y1 : top;
+		drawRows(job, y0, top, blendRow, fIslandRow[0]);
+		job->topTime = mach_absolute_time() - began;
+		job->topRows = (uint32_t) (top - y0);
+		drawRows(job, top, y1, blendRow, fIslandRow[0]);
 	}
+	job->shareTime[0] = mach_absolute_time() - began;
+	job->shareCpu[0] = (uint32_t) cpu_number();
 	IOLockLock(fHelperLock);
 	while (fHelpersBusy != 0) {
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
@@ -507,7 +648,7 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 
 bool
 IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
-    int32_t px0, int32_t py0, int32_t px1, int32_t py1)
+    int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming * timing)
 {
 	uint32_t copyStride = 0;
 	bool wholeSurf = false;
@@ -521,31 +662,49 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 		}
 		return false;
 	}
-	if (fThreads > 1 && fHelpersStarted + 1 == fThreads && sh >= DRAW_MIN_PARALLEL_ROWS) {
-		RowJob job = {};
+	RowJob job = {};
+	job.dstBase = fBase;
+	job.pixels = s->pixels();
+	job.pixelFormat = s->info.pixelFormat;
+	job.stride = s->info.bytesPerRow;
+	job.copyStride = copyStride;
+	job.sx = sx;
+	job.sy = sy;
+	job.sw = sw;
+	job.sh = sh;
+	job.px1 = sw;
+	job.py1 = sh;
+	job.bufferSeq = fBufferSeq[flip.shown ^ 1];
+	job.dpuScaleCopy = true;
+	job.dpuScaleWhole = wholeSurf;
 
-		job.dstBase = fBase;
-		job.pixels = s->pixels();
-		job.stride = s->info.bytesPerRow;
-		job.copyStride = copyStride;
-		job.sx = sx;
-		job.sy = sy;
-		job.by0 = 0;
-		job.by1 = sh;
-		job.dpuScaleCopy = true;
-		job.dpuScaleWhole = wholeSurf;
+	uint64_t began = timing ? mach_absolute_time() : 0;
+	bool changed = dirtyBand(&job);
+	if (timing) {
+		timing->dirty = mach_absolute_time() - began;
+		timing->mode = "dpu";
+	}
+	if (!changed) {
+		fStatUnchanged++;
+		return true;
+	}
+
+	began = timing ? mach_absolute_time() : 0;
+	islandMask(&fIslandCopy, (uint32_t) sw, (uint32_t) sh);
+	/* dirtyBand's first/last changed rows describe only the last frame, not the target slot. */
+	job.by0 = 0;
+	job.by1 = sh;
+	if (fThreads > 1 && fHelpersStarted + 1 == fThreads && shouldParallelDraw(&job)) {
 		runHelperRows(&job, NULL);
 	} else {
-		dpu_scale_copy_rows(fBase, s->pixels(), s->info.bytesPerRow, copyStride,
-		    sx, sy, 0, sh, wholeSurf);
+		copyDpuRows(&job, 0, sh);
 	}
-	/* the copy is the whole display (flip_dpu_scale_prepare): the island on it, scaled with it */
-	islandMask(&fIslandCopy, (uint32_t) sw, (uint32_t) sh);
-	for (int32_t y = fIslandCopy.y0; y < fIslandCopy.y0 + fIslandCopy.h; y++) {
-		fb_island_row(&fIslandCopy, y, (uint32_t *) (void *) (fBase + (size_t) y * copyStride),
-		    s->info.pixelFormat == FOURCC('l', '1', '0', 'r'));
-	}
+	fBufferSeq[flip.shown ^ 1] = fRowSeq;
 	flip_dpu_scale_finish();
+	if (timing) {
+		timing->draw = mach_absolute_time() - began;
+		timing->band = (uint32_t) sh;
+	}
 	return true;
 }
 
@@ -585,11 +744,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (px1 <= px0 || py1 <= py0) {
 		return;
 	}
-	if (fSingleLayer && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1)) {
-		fRowHashRows = 0;
+	if (fSingleLayer && overlayMirror() == NULL && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, timing)) {
 		return;
 	}
-	if (!fSingleLayer && flip_dpu_scale_fallback()) {
+	if ((!fSingleLayer || overlayMirror() != NULL) && flip_dpu_scale_fallback()) {
 		fRowHashRows = 0;
 		fAllChangedSeq = ++fRowSeq;
 	}
@@ -616,6 +774,12 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		}
 	}
 	filter = filter && fBlendRow != NULL;
+	/* a row each drawer makes the island's rows in (drawRows()); a drawer without one masks in place */
+	if (fSingleLayer && fIsland.h != 0 && fIslandRow[0] == NULL) {
+		for (unsigned i = 0; i < fThreads && i < 8; i++) {
+			fIslandRow[i] = IONew(uint32_t, fPanelWidth);
+		}
+	}
 	cx0 = px0 < 0 ? 0 : px0;
 	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
 	job.pixels = s->pixels();
@@ -657,6 +821,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 				bzero(fBase + (size_t) y * fRowBytes + (size_t) cx1 * 4, (size_t) (fPanelWidth - cx1) * 4);
 			}
 		}
+		fb_pixel_mirror_clear(overlayMirror(), 0, 0, (int32_t) fPanelWidth, cy0);
+		fb_pixel_mirror_clear(overlayMirror(), 0, cy1, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
+		fb_pixel_mirror_clear(overlayMirror(), 0, cy0, cx0, cy1);
+		fb_pixel_mirror_clear(overlayMirror(), cx1, cy0, (int32_t) fPanelWidth, cy1);
 		flip_whole();
 	}
 	/* which pixel of a source row each pixel of a panel row takes: worked out once per geometry */
@@ -684,9 +852,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	fLastAllDirty = job.allDirty;
 	fStatBandRows += (uint64_t) (job.by1 - job.by0);
 	bool inline_draw = fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads || !shouldParallelDraw(&job);
+	uint32_t clock_mhz = timing ? fb_clock_mhz() : 0;
 	uint64_t draw_began = timing ? mach_absolute_time() : 0;
 	if (inline_draw) {
-		drawRows(&job, job.by0, job.by1, fBlendRow);
+		drawRows(&job, job.by0, job.by1, fBlendRow, fIslandRow[0]);
 	} else {
 		runHelperRows(&job, fBlendRow);
 	}
@@ -694,6 +863,22 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		timing->draw = mach_absolute_time() - draw_began;
 		timing->mode = inline_draw ? "inline" : "helper";
 		timing->band = job.by1 > job.by0 ? static_cast<uint32_t>(job.by1 - job.by0) : 0;
+		timing->clockMhz = clock_mhz;
+		if (!inline_draw) {
+			timing->presenter = job.shareTime[0];
+			timing->helper = job.shareTime[1];
+			timing->top = job.topTime;
+			timing->presenterCpu = job.shareCpu[0];
+			timing->helperCpu = job.shareCpu[1];
+			timing->topRows = job.topRows;
+		}
+	}
+	if (job.allDirty) {
+		if (fSingleLayer && (cx0 > 0 || py0 > 0 || cx1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
+			overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
+		} else {
+			overlayMarkMirrorValid(cx0, job.by0, cx1, job.by1);
+		}
 	}
 	fBufferSeq[targetBuf] = fRowSeq;
 	fLastBufSeqAfter = fRowSeq;

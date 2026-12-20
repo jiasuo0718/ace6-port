@@ -182,7 +182,8 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	if ((fmt != FLIP_FOURCC_BGRA && !is_l10r) || dst_w0 == 0 || dst_w1 == 0 || dst_h == 0) {
 		return false;
 	}
-	if (src_w < dst_w || src_h < dst_h || src_w > dst_w * 4u || src_h > dst_h * 4u) {
+	if (src_w == 0 || src_h == 0 || src_w * 2u < dst_w || src_h * 2u < dst_h ||
+	    src_w > dst_w * 4u || src_h > dst_h * 4u) {
 		return false;
 	}
 	if (stride < src_w * 4u || (stride & 3u) != 0) {
@@ -191,8 +192,17 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 
 	uint32_t step_h = (uint32_t) (((uint64_t) src_w << FLIP_QSEED3_PHASE_SHIFT) / dst_w);
 	uint32_t step_v = (uint32_t) (((uint64_t) src_h << FLIP_QSEED3_PHASE_SHIFT) / dst_h);
-	int64_t init_x0 = (int64_t) (step_h - FLIP_QSEED3_PHASE_UNIT) / 2;
-	int64_t init_y = (int64_t) (step_v - FLIP_QSEED3_PHASE_UNIT) / 2;
+	if (step_h == 0 || step_v == 0 || step_h > FLIP_QSEED3_PHASE_STEP_MASK || step_v > FLIP_QSEED3_PHASE_STEP_MASK) {
+		return false;
+	}
+	int64_t init_x0 = ((int64_t) step_h - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
+	int64_t init_y = ((int64_t) step_v - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
+	if (init_x0 < 0) {
+		init_x0 = 0;
+	}
+	if (init_y < 0) {
+		init_y = 0;
+	}
 	int64_t seam_pos = init_x0 + (int64_t) dst_w0 * (int64_t) step_h;
 	uint32_t split_x = (uint32_t) (seam_pos >> FLIP_QSEED3_PHASE_SHIFT);
 	int64_t init_x1 = seam_pos - ((int64_t) split_x << FLIP_QSEED3_PHASE_SHIFT);
@@ -428,7 +438,7 @@ flip_dpu_scale_draw(uint8_t * dst_buf, const uint8_t * pixels, uint32_t surf_w, 
 }
 
 static bool
-flip_dpu_scale_quiesce(bool poweroff)
+flip_dpu_scale_restore(bool poweroff)
 {
 	if (!dpuScale.active) {
 		return false;
@@ -437,8 +447,6 @@ flip_dpu_scale_quiesce(bool poweroff)
 		flip_restore_boot_scale();
 		bzero(flip.va[0], flip.bytes);
 		bzero(flip.va[1], flip.bytes);
-		flip_point(0);
-		flip_taken(40000, false);
 		return true;
 	}
 	uint32_t panel_w = dpuScale.dst_w[0] + dpuScale.dst_w[1];
@@ -465,11 +473,5 @@ flip_dpu_scale_quiesce(bool poweroff)
 		}
 	}
 	flip_restore_boot_scale();
-	flip_point(0);
-	if (!flip_taken(40000, false)) {
-#ifndef FB_DPU_SCALE_HOST_TEST
-		IOLog("MiniIOMobileFramebuffer: boot framebuffer flush still pending at handoff\n");
-#endif
-	}
 	return true;
 }

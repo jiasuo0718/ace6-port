@@ -1,35 +1,14 @@
 /*
- * The resting Dynamic Island of iPhone18,3, black where frames go to the panel.
+ * The resting Dynamic Island mask, black where frames go to the panel.
  *
- * On an iPhone with the island, iOS draws nothing there at rest. SpringBoard gives the container the
- * rendering style "No Content" while no element shows on the main display of a device that is not
- * virtual (-[SBSARenderingAndCloningPreferencesProvider preferencesFromContext:], 0x2242a9c80 in the
- * 23G90__iPhone18,3 cache); that style sets the CAGainMapLayer's render mode to "none" and hides the
- * black substitute view (-[_SBSystemApertureGainMapView setRenderingConfiguration:], 0x2242b1d44).
- * The black pill on the glass is the sensor cut-outs and the display hardware between them. The K90
- * has one round camera hole, so the kernel blackens the sensor region on the frames it sends to the
- * panel, in the hardware's place: iOS's screenshots, screen recordings and IOSurfaces do not have it,
- * the scanout buffers (and the loader's screenshots of them) do.
- *
- * The region, as SpringBoard lays out the island around it (SpringBoardUIServices,
- * -[SBUISystemApertureLayoutMetrics ...]):
- *   sensorRegionSize, 0x1ab8dc26c: 125.333 x 36.667 points, the native pixel width being even
- *     (_screenPixelWidthIsEven, 0x1ab8dc2a4; 125 points wide when odd); constants at 0x1ab993148 and
- *     0x1ab993150;
- *   _minimumScreenEdgeInset, 0x1ab8dc5e4: 14 points from the top for ArtworkDeviceSubType 2622
- *     (constant at 0x1ab9931a8);
- *   -[SBSystemApertureViewController _frameForSensorRegionInBounds:] (SpringBoard, 0x2242e6590): that
- *     size centred across the screen (UIRectCenteredXInRectScale) at that inset;
- *   the inert container is a capsule, its corner radius half its height.
- * At 3 pixels a point on the 1206 x 2622 display: x 415, y 42, 376 x 110 pixels, radius 55. Other
- * displays (the 1125 x 2436 default has a notch, not an island) get no mask.
+ * Extended for OnePlus Ace 6 (PLQ110, 1272x2800) to cover 23G90 Dynamic Island displays:
+ *   - 1206x2622 (402 pt, screen type 25/26): x=415, y=42, 376x110, radius 55
+ *   - 1320x2868 (440 pt, screen type 27/28): x=472, y=42, 376x110, radius 55
  *
  * Coordinates: a mask is made for a grid of gw x gh pixels laid over the whole display (the panel, or
  * the copy the display controller scales). Each grid pixel is sampled 16 x 16 times about its middle,
  * (2i + 1) * W / (2 gw) of the display, where sample_at() in MiniFramebufferRows.inc puts it. Integer
  * arithmetic only (the kernel has no floating point), in display pixels times 4096.
- *
- * Kept apart from the driver so that the host can build it as it is (tools/tests/test-fb-island.py).
  */
 #ifndef _MINI_FRAMEBUFFER_ISLAND_H
 #define _MINI_FRAMEBUFFER_ISLAND_H
@@ -45,14 +24,8 @@
 #define FB_ISLAND_HEIGHT                110     /* 36.667 pt */
 #define FB_ISLAND_TOP                   42      /* 14 pt */
 
-/*
- * The K90's camera hole: its bounding rectangle in panel pixels (1156 x 2510), as Android's
- * DisplayCutout gives it, joined to the island where it reaches out of it (a circle in that
- * rectangle). 待 Android dumpsys display 实测: until it is measured the rectangle is empty and the mask
- * is the island alone.
- */
-#define FB_ISLAND_HOLE_PANEL_WIDTH      1156u
-#define FB_ISLAND_HOLE_PANEL_HEIGHT     2510u
+#define FB_ISLAND_HOLE_PANEL_WIDTH      1272u
+#define FB_ISLAND_HOLE_PANEL_HEIGHT     2800u
 #ifndef FB_ISLAND_HOLE_RIGHT
 #define FB_ISLAND_HOLE_LEFT             0
 #define FB_ISLAND_HOLE_TOP              0
@@ -92,13 +65,22 @@ fb_island_capsule_of(int64_t l, int64_t t, int64_t r, int64_t b)
 static inline bool
 fb_island_shape_for_display(uint32_t W, uint32_t H, struct fb_island_shape * s)
 {
-	int64_t x = ((int64_t) W - FB_ISLAND_WIDTH) / 2;
+	int64_t top, width, height, x;
 
-	if (W != FB_ISLAND_DISPLAY_WIDTH || H != FB_ISLAND_DISPLAY_HEIGHT) {
+	if (W == 1206u && H == 2622u) {
+		top = 42;
+		width = 376;
+		height = 110;
+	} else if (W == 1320u && H == 2868u) {
+		top = 42;
+		width = 376;
+		height = 110;
+	} else {
 		return false;
 	}
-	s->island = fb_island_capsule_of(x * FB_ISLAND_Q, (int64_t) FB_ISLAND_TOP * FB_ISLAND_Q,
-	    (x + FB_ISLAND_WIDTH) * FB_ISLAND_Q, (int64_t) (FB_ISLAND_TOP + FB_ISLAND_HEIGHT) * FB_ISLAND_Q);
+	x = ((int64_t) W - width) / 2;
+	s->island = fb_island_capsule_of(x * FB_ISLAND_Q, top * FB_ISLAND_Q,
+	    (x + width) * FB_ISLAND_Q, (top + height) * FB_ISLAND_Q);
 	/* the panel shows the whole display: panel pixel edge p is at p * W / panel width of it */
 	s->hole = fb_island_capsule_of(
 	    (int64_t) FB_ISLAND_HOLE_LEFT * W * FB_ISLAND_Q / FB_ISLAND_HOLE_PANEL_WIDTH,
@@ -264,11 +246,11 @@ fb_island_dim(uint32_t p, uint32_t keep, bool l10r)
 }
 
 /*
- * Grid row `y` of the mask onto `row`, the grid's row y (pixel 0 at row[0]). Only for a row just
- * written from the frame: a pixel of the edge darkened twice would be darker than the edge.
+ * Grid row `y` of the mask onto `row`, reading source pixels from cached `src` (when non-NULL) so
+ * write-combined scanout memory is never read back. Solid black interior always writes opaque black.
  */
 static inline void
-fb_island_row(const struct fb_island_mask * m, int32_t y, uint32_t * row, bool l10r)
+fb_island_row_src(const struct fb_island_mask * m, int32_t y, uint32_t * row, const uint32_t * src, bool l10r)
 {
 	int32_t r = y - m->y0;
 
@@ -278,18 +260,30 @@ fb_island_row(const struct fb_island_mask * m, int32_t y, uint32_t * row, bool l
 	const uint8_t * cover = m->cover + (uint64_t) r * (uint64_t) m->w;
 	const uint16_t * span = m->span + 4 * r;
 	uint32_t * to = row + m->x0;
+	const uint32_t * from = (src != NULL ? src : row) + m->x0;
 	uint32_t alpha = l10r ? 0xc0000000u : 0xff000000u;
 	int32_t x;
 
 	for (x = span[0]; x < span[2]; x++) {
-		to[x] = fb_island_dim(to[x], 255u - cover[x], l10r);
+		to[x] = fb_island_dim(from[x], 255u - cover[x], l10r);
 	}
 	for (; x < span[3]; x++) {
-		to[x] &= alpha;
+		to[x] = src != NULL ? (from[x] & alpha) : alpha;
 	}
 	for (; x < span[1]; x++) {
-		to[x] = cover[x] == 255 ? to[x] & alpha : fb_island_dim(to[x], 255u - cover[x], l10r);
+		to[x] = cover[x] == 255 ? (src != NULL ? (from[x] & alpha) : alpha) :
+		    fb_island_dim(from[x], 255u - cover[x], l10r);
 	}
+}
+
+/*
+ * Grid row `y` of the mask onto `row`, the grid's row y (pixel 0 at row[0]). Only for a row just
+ * written from the frame: a pixel of the edge darkened twice would be darker than the edge.
+ */
+static inline void
+fb_island_row(const struct fb_island_mask * m, int32_t y, uint32_t * row, bool l10r)
+{
+	fb_island_row_src(m, y, row, NULL, l10r);
 }
 
 #endif /* _MINI_FRAMEBUFFER_ISLAND_H */

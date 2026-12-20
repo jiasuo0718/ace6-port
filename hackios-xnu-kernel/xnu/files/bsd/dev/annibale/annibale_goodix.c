@@ -672,3 +672,9 @@ annibale_goodix_init(void)
 		thread_deallocate(thread);
 	}
 }
+
+void
+annibale_touch_display_power(bool on)
+{
+	(void)on;
+}

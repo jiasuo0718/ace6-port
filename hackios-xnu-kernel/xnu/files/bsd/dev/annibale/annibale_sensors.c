@@ -369,12 +369,12 @@ annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at)
 		return EINVAL;
 	}
 	lck_mtx_lock(&sensors_lck);
-	if (!ssc_srv_up || !ssc_accel.suid.valid || ssc_accel.sample.received_at == 0) {
+	if (!ssc_srv_up || !ssc_accel_suid.valid || ssc_accel_ts == 0) {
 		lck_mtx_unlock(&sensors_lck);
 		return EAGAIN;
 	}
-	memcpy(xyz, ssc_accel.sample.sensor_xyz_milli, sizeof(int32_t) * 3);
-	*received_at = ssc_accel.sample.received_at;
+	memcpy(xyz, ssc_accel_milli, sizeof(int32_t) * 3);
+	*received_at = ssc_accel_ts;
 	lck_mtx_unlock(&sensors_lck);
 	return 0;
 }
