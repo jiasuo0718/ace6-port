@@ -119,7 +119,7 @@ def build_patched_input26(work: Path) -> bytes:
     src = _one(
         src,
         "    prox_service = make_service_ext(client, \"Annibale proximity sensor\", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);\n"
-        "    start_sensors_poller(queue, client, prox_service);\n"
+        "    start_sensors_poller(sensor_queue, client, prox_service);\n"
         "    say(\"input26: services registered (prox=%p, ALS pending a real source); reading %s\\n\", (void *)prox_service, ANNIBALE_TOUCH_DEVICE);",
         "    /* Purge redundant non-Ace6 sensor registry files in two passes so ADSP sensors-ssc boots fast */\n"
         "    {\n"
@@ -152,7 +152,7 @@ def build_patched_input26(work: Path) -> bytes:
         "    }\n"
         "    prox_service = make_service_ext(client, \"Annibale proximity sensor\", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);\n"
         "    IOHIDServiceClientRef als_service = make_service_ext(client, \"Annibale ambient light sensor\", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ALS, true, false);\n"
-        "    start_sensors_poller(queue, client, prox_service, als_service);\n"
+        "    start_sensors_poller(sensor_queue, client, prox_service, als_service);\n"
         "    say(\"input26: services registered (prox=%p, als=%p); reading %s\\n\", (void *)prox_service, (void *)als_service, ANNIBALE_TOUCH_DEVICE);",
     )
     src = _one(
