@@ -20,6 +20,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Restore executable bits
+        run: |
+          find . -name '*.sh' -exec chmod +x {} +
+          chmod +x hackios-xnu-kernel/xnu26/xcrun
+          chmod +x hackios-xnu-kernel/xnu-deps/host/bin/* 2>/dev/null || true
+
       - name: Toolchain
         run: |
           sw_vers
