@@ -2,6 +2,12 @@ name: build-ace6
 
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: 'jobs to run'
+        default: all
+        type: choice
+        options: [all, kernel, userland, air]
 
 concurrency:
   group: build-ace6
@@ -9,6 +15,7 @@ concurrency:
 
 jobs:
   kernel:
+    if: ${{ inputs.only == 'all' || inputs.only == 'kernel' }}
     runs-on: macos-26
     timeout-minutes: 300
     env:
@@ -78,4 +85,128 @@ jobs:
           path: |
             out/ace6/mac-build/k90-board-kernel-*/mach.k90-board.bin
             out/ace6/mac-build/k90-board-kernel-*/review.json
+          if-no-files-found: error
+
+  # G41 fix, driver side: libannibalemetal.dylib + AnnibaleMetal.bundle, same command tools/k90auto/package.py
+  # build() runs (clang -arch arm64e against the iPhoneOS SDK, adhoc-signed).
+  userland-driver:
+    if: ${{ inputs.only == 'all' || inputs.only == 'userland' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Link userland sources
+        run: |
+          ln -sfn ../hackios-xnu-userland/userland hackios-xnu-kernel/userland
+
+      - name: Build libannibalemetal.dylib and AnnibaleMetal bundle
+        run: |
+          cd hackios-xnu-kernel
+          SDK_FLAGS="-arch arm64e -miphoneos-version-min=26.0 -Iuserland/src/boot -Iuserland/src/inject -Iuserland/src/gfx -Iuserland/src/services -Iuserland/src/apps -Iuserland/src/tests"
+          SRC="tools/userland-driver/annibalemetal.m tools/userland-driver/annibaledrawable.m"
+          FLAGS="-O1 -framework Foundation -framework IOKit -framework Metal"
+          set -x
+          xcrun -sdk iphoneos clang $SDK_FLAGS $FLAGS -fno-objc-arc -dynamiclib -install_name /annibale/lib/libannibalemetal.dylib $SRC -lobjc -o libannibalemetal.dylib
+          xcrun -sdk iphoneos clang $SDK_FLAGS $FLAGS -fno-objc-arc -bundle $SRC -lobjc -o AnnibaleMetal
+          codesign --force --sign - libannibalemetal.dylib
+          codesign --force --sign - AnnibaleMetal
+          set +x
+          ls -la libannibalemetal.dylib AnnibaleMetal
+          shasum -a 256 libannibalemetal.dylib AnnibaleMetal
+          xcrun lipo -archs libannibalemetal.dylib
+          xcrun nm -gU libannibalemetal.dylib | grep -i reflection | head -20 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ace6-userland-driver
+          path: |
+            hackios-xnu-kernel/libannibalemetal.dylib
+            hackios-xnu-kernel/AnnibaleMetal
+          if-no-files-found: error
+
+  # G41 fix, AIR side, step 1 (Linux, free minutes): download Mesa 26.2.5 and apply tools/mesa patches
+  # (PREPARE=1 REBASE=26) exactly as mk-mesa.sh does; hand the patched tree to the macOS job.
+  mesa-prepare:
+    if: ${{ inputs.only == 'all' || inputs.only == 'air' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GNU patch and xz
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq patch xz-utils
+
+      - name: Download and patch Mesa 26.2.5 (PREPARE)
+        run: |
+          cd hackios-xnu-userland
+          PREPARE=1 VERSION=26.2.5 SHA256=794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5 REBASE=26 bash tools/mk-mesa.sh
+
+      - name: Archive patched Mesa tree
+        run: |
+          cd hackios-xnu-kernel/xnu-deps/build/mesa
+          ls -la mesa-26.2.5 | head -20
+          cat out/patch-rejects.txt 2>/dev/null || true
+          tar cJf mesa-patched.tar.xz mesa-26.2.5
+          ls -la mesa-patched.tar.xz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ace6-mesa-patched
+          path: hackios-xnu-kernel/xnu-deps/build/mesa/mesa-patched.tar.xz
+          if-no-files-found: error
+
+  # G41 fix, AIR side, step 2 (macOS): meson cross setup for arm64e + build libannibaleair.dylib
+  # (tools/k90auto/setup-mesa-arm64e.py then tools/k90auto/build-air.py).
+  air:
+    if: ${{ inputs.only == 'all' || inputs.only == 'air' }}
+    needs: mesa-prepare
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch patched Mesa tree
+        uses: actions/download-artifact@v4
+        with:
+          name: ace6-mesa-patched
+          path: hackios-xnu-kernel/xnu-deps/build/mesa
+
+      - name: Unpack Mesa tree
+        run: |
+          cd hackios-xnu-kernel/xnu-deps/build/mesa
+          tar xJf mesa-patched.tar.xz
+          rm -f mesa-patched.tar.xz
+          ls mesa-26.2.5/src/compiler/air | head -5
+
+      - name: Toolchain (meson 1.12.1 venv, bison, ninja)
+        run: |
+          brew install bison ninja
+          python3 -m venv /tmp/mesa-rebase/venv
+          /tmp/mesa-rebase/venv/bin/pip -q install mako pyyaml packaging "meson==1.12.1"
+          echo "AIR_VENV=/tmp/mesa-rebase/venv/bin" >> "$GITHUB_ENV"
+          echo "AIR_BISON=$(brew --prefix bison)/bin" >> "$GITHUB_ENV"
+          echo "AIR_NINJA=$(which ninja)" >> "$GITHUB_ENV"
+
+      - name: Meson setup arm64e cross build
+        run: python3 tools/k90auto/setup-mesa-arm64e.py
+
+      - name: Build libannibaleair.dylib
+        run: python3 tools/k90auto/build-air.py
+
+      - name: Verify
+        run: |
+          L=hackios-xnu-kernel/out/ios26-resume/bbmetal-device/libannibaleair.dylib
+          R=hackios-xnu-kernel/out/ios26-resume/mesa-arm64e/air-build-record.json
+          ls -la "$L" "$R"
+          shasum -a 256 "$L"
+          codesign -dv "$L" 2>&1 | head -3
+          xcrun nm -gU "$L" | grep -i reflection | head -20 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ace6-air
+          path: |
+            hackios-xnu-kernel/out/ios26-resume/bbmetal-device/libannibaleair.dylib
+            hackios-xnu-kernel/out/ios26-resume/mesa-arm64e/air-build-record.json
           if-no-files-found: error
