@@ -1,0 +1,75 @@
+name: build-ace6
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-ace6
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      XNU26_SRC: ${{ github.workspace }}/out/ace6/kernel-src/xnu-src/xnu-12377.121.6
+      ACE6_KERNEL_SRC: ${{ github.workspace }}/out/ace6/kernel-src/xnu-src/xnu-12377.121.6
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      MAKE: make
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          uname -m
+          sysctl -n hw.ncpu hw.memsize
+          df -h /
+
+      - name: Install GNU make and unifdef
+        run: |
+          brew install make unifdef
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch xnu-12377.121.6 and apply annibale patches
+        run: |
+          mkdir -p "$(dirname "$XNU26_SRC")"
+          bash hackios-xnu-kernel/xnu26/apply.sh "$XNU26_SRC"
+
+      - name: Stage 1 dependencies (Apple open sources + iPhoneOS SDK)
+        run: bash hackios-xnu-kernel/xnu26/deps-macos.sh --stage1
+
+      - name: Export kernel headers
+        run: bash hackios-xnu-kernel/xnu26/build-macos.sh exporthdrs installhdrs
+
+      - name: Stage 2 dependencies (libfirehose_kernel.a + libpthread_kext.a)
+        run: bash hackios-xnu-kernel/xnu26/deps-macos.sh --stage2
+
+      - name: Build xnu kernel with ath12k Wi-Fi driver
+        run: bash hackios-xnu-kernel/xnu26/build-macos.sh
+
+      - name: Build PLQ110 board kernel (44 Ace 6 objects)
+        run: |
+          python3 tools/ace6/mac/ram/k90_board_kernel.py --standalone \
+            --ath12k hackios-xnu-kernel/xnu-deps/build/ath12k/out/ath12k.o
+
+      - name: Verify outputs
+        run: |
+          ls -la out/ace6/mac-build/ | tail -20
+          K=$(find out/ace6/mac-build -maxdepth 2 -name mach.k90-board.bin | tail -1)
+          echo "kernel=$K"
+          shasum -a 256 "$K"
+          xcrun lipo -archs "$K"
+          cat "$(dirname "$K")/review.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ace6-kernel
+          path: |
+            out/ace6/mac-build/k90-board-kernel-*/mach.k90-board.bin
+            out/ace6/mac-build/k90-board-kernel-*/review.json
+          if-no-files-found: error
