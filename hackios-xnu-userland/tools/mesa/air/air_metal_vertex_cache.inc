@@ -14,6 +14,7 @@ struct rwa_vertex_cso_entry {
    char entry_name[64];
    void *mem_ctx;
    void *vs_cso;
+   void *vs_window_cso;
    struct air_shader_info vinfo;
    struct rwa_slot vert_slots[RWA_MAX_TEXTURES];
    bool vert_compare_sampler[RWA_MAX_TEXTURES];
@@ -57,13 +58,13 @@ rwa_vertex_cso_lookup(struct rwa_device *device, const void *bitcode, size_t siz
 
 static struct rwa_vertex_cso_entry *
 rwa_vertex_cso_insert(struct rwa_device *device, const void *bitcode, size_t size,
-                      const char *entry_name, void *vs_cso,
+                      const char *entry_name, void *vs_cso, void *vs_window_cso,
                       const struct air_shader_info *vinfo,
                       const struct rwa_slot vert_slots[RWA_MAX_TEXTURES],
                       const bool vert_compare_sampler[RWA_MAX_TEXTURES],
                       unsigned fetched_count)
 {
-   if (!device || !bitcode || size < 4 || !vs_cso)
+   if (!device || !bitcode || size < 4 || !vs_cso || !vs_window_cso)
       return NULL;
 
    struct rwa_vertex_cso_entry *e = calloc(1, sizeof(*e));
@@ -74,6 +75,7 @@ rwa_vertex_cso_insert(struct rwa_device *device, const void *bitcode, size_t siz
    snprintf(e->entry_name, sizeof(e->entry_name), "%s", entry_name ? entry_name : "");
    e->mem_ctx = ralloc_context(NULL);
    e->vs_cso = vs_cso;
+   e->vs_window_cso = vs_window_cso;
    if (vinfo) {
       e->vinfo = *vinfo;
       e->vinfo.notes = NULL;
@@ -144,10 +146,14 @@ rwa_vertex_cso_release(struct rwa_device *device, struct rwa_render *render)
          e->refcnt--;
       render->cached_vcso_entry = NULL;
       render->vs_cso = NULL;
-   } else if (render->vs_cso) {
-      if (pipe)
+      render->vs_window_cso = NULL;
+   } else {
+      if (pipe && render->vs_cso)
          pipe->delete_vs_state(pipe, render->vs_cso);
+      if (pipe && render->vs_window_cso)
+         pipe->delete_vs_state(pipe, render->vs_window_cso);
       render->vs_cso = NULL;
+      render->vs_window_cso = NULL;
    }
 }
 
@@ -168,6 +174,8 @@ rwa_vertex_cso_cache_destroy(struct rwa_device *device)
       struct rwa_vertex_cso_entry *next = e->next;
       if (e->vs_cso && pipe)
          pipe->delete_vs_state(pipe, e->vs_cso);
+      if (e->vs_window_cso && pipe)
+         pipe->delete_vs_state(pipe, e->vs_window_cso);
       if (e->mem_ctx)
          ralloc_free(e->mem_ctx);
       free(e);
@@ -177,20 +185,25 @@ rwa_vertex_cso_cache_destroy(struct rwa_device *device)
 
 static nir_shader *
 prepare_stage_nir(struct rwa_device *device, nir_shader *nir, const struct air_shader_info *info,
-                  const struct rwa_yuv_key *yuv, char *why, size_t why_size)
+                  const struct rwa_yuv_key *yuv, bool point_yflip, bool window_space,
+                  char *why, size_t why_size)
 {
    nir_shader *clone = nir_shader_clone(NULL, nir);
    if (!clone) {
       say(why, why_size, "out of memory compiling a shader stage");
       return NULL;
    }
+   if (point_yflip)
+      pointcoord_apply_yflip(clone);
+   if (window_space)
+      windowspace_apply(clone);
    if ((yuv && (!lower_yuv(clone, yuv, why, why_size) ||
                 !lower_rgb2p_samples(clone, info, yuv, why, why_size))) ||
        !lower_half_for_backend(clone, device, info, why, why_size)) {
       ralloc_free(clone);
       return NULL;
    }
-   finalize_for_gallium(clone, device->screen);
+   finalize_for_gallium(clone, device->screen, device->software);
    return clone;
 }
 

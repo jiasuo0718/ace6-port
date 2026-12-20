@@ -121,7 +121,9 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       nir_def *d = air_get_ssa(c, in->operands[3]);
       if (!a || !b || !d)
          return false;
-      air_set(c, &in->base, air_val_ssa(c, nir_ffma(&c->b, a, b, d)));
+      nir_def *r = air_type_scalar(in->base.type)->kind == AIR_TYPE_BFLOAT
+         ? nir_bffma(&c->b, a, b, d) : nir_ffma(&c->b, a, b, d);
+      air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
    if (!strncmp(name, "llvm.fabs.", 10) || !strncmp(name, "llvm.abs.", 9)) {

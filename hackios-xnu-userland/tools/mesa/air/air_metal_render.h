@@ -168,11 +168,9 @@ struct rwa_vertex_layout {
  * end.
  *
  * It is in the SHAPE because that is where Metal puts it -- blend state is compiled into
- * the pipeline, not set on the encoder -- with ONE exception that is therefore refused:
- * the four factors that read Metal's BLEND COLOUR
- * (-setBlendColorRed:green:blue:alpha:) are encoder state, this contract has nowhere to
- * carry it, and the driver's own setter is a stub. See the refusal list at
- * rwa_render_create.
+ * the pipeline, not set on the encoder. The one exception is Metal's blend colour: the
+ * factors that read it are pipeline state, while the colour itself is encoder state and
+ * travels in rwa_draw.blend_color.
  */
 struct rwa_color_blend {
 	unsigned blending_enabled;               /* isBlendingEnabled */
@@ -234,6 +232,31 @@ struct rwa_render_shape {
 	 */
 	struct rwa_color_blend color_blend[8];
 	unsigned color_blend_count;
+
+	/*
+	 * The GL compatibility half of MTLRenderPipelineDescriptor, appended for the same
+	 * reason the blend entries are. Every one of these is a private Metal property except
+	 * rasterization and the alpha-to-coverage pair; AppleMetalGLRenderer fills all of them
+	 * while lowering GL state, and the descriptor object answers them whether the caller
+	 * is GLD or an ordinary Metal application.
+	 *
+	 * `rasterization_disabled` is inverted because Metal's default is enabled and a zeroed
+	 * shape must keep meaning that default. The other fields all have zero as their
+	 * default or as a value that only matters while their enable bit is set.
+	 * `alpha_test_reference` is deliberately absent: Metal keeps it on the render encoder,
+	 * so it cannot be pipeline state here.
+	 */
+	unsigned opengl_mode_enabled;
+	unsigned rasterization_disabled;
+	unsigned logic_operation_enabled;
+	unsigned logic_operation;              /* MTLLogicOperation */
+	unsigned alpha_test_enabled;
+	unsigned alpha_test_function;          /* MTLCompareFunction */
+	unsigned point_smooth_enabled;
+	unsigned clip_distance_enable_mask;
+	unsigned alpha_to_coverage_enabled;
+	unsigned alpha_to_one_enabled;
+	unsigned depth_stencil_write_disabled;
 };
 
 /*
@@ -417,21 +440,12 @@ void rwa_depth_stencil_destroy(struct rwa_depth_stencil *state);
  * blend fields were added to end, so each is a sentence with the caller's own words in
  * it:
  *
- *   - MTLBlendFactorBlendColor, OneMinusBlendColor, BlendAlpha and OneMinusBlendAlpha
- *     (11-14). Gallium has all four (PIPE_BLENDFACTOR_CONST_COLOR and friends) and so
- *     does the hardware; what nothing here has is the COLOUR. Metal keeps it on the
- *     encoder, -setBlendColorRed:green:blue:alpha:, so it is not pipeline state and not
- *     in this shape -- and the driver's own setter is a stub that drops it. Honouring
- *     them would blend against the zero a Gallium context starts with, which is
- *     "multiply by nothing": the layer would vanish instead of failing. Serving them is
- *     one float[4] in rwa_draw and one call to set_blend_color, on the day something
- *     asks.
  *   - MTLBlendFactorSource1Color, OneMinusSource1Color, Source1Alpha and
- *     OneMinusSource1Alpha (15-18): dual-source blending, where the second factor comes
- *     from a SECOND fragment output at [[color(0), index(1)]]. Neither this contract nor
- *     this frontend carries a second output -- air_shader_info has one colour per target
- *     and nothing names an index -- so the factor would read whatever register happened
- *     to be there.
+ *     OneMinusSource1Alpha (15-18) when the fragment function declares no output at
+ *     [[color(n), index(1)]] for the attachment that asks for one, or when the screen
+ *     reports too few dual-source render targets. The factors themselves are served:
+ *     Gallium's SRC1 factors are the second output, and the blend-colour factors
+ *     (11-14) are served against rwa_draw.blend_color.
  *   - MTLBlendFactorSourceAlphaSaturated as the sourceAlphaBlendFactor or the
  *     destinationAlphaBlendFactor -- and only there. For the three colour channels the
  *     factor is min(As, 1 - Ad) in Metal and in GL alike and it is served; for the ALPHA
@@ -584,10 +598,10 @@ void rwa_render_destroy(struct rwa_render *render);
  * nothing to bound it against: the shader reads its own buffer with it, and reading past
  * that buffer is the application's business, exactly as it is in Metal.
  *
- * Primitive restart is not in this contract because it is not in Metal: there is no
- * restart index anywhere in MTLRenderCommandEncoder, so 0xFFFF is an ordinary index
- * here, and Gallium's `primitive_restart` stays off. A driver ported from GL would get
- * that backwards.
+ * Primitive restart follows Metal's default unless the encoder SPI overrides it through
+ * the appended fields below: mode 0 keeps the largest index of the index type as the
+ * restart index, mode 1 disables restart and mode 2 enables it. Metal and OpenGL ES both
+ * use that largest index here; Metal has no custom-index call in this encoder contract.
  */
 struct rwa_vertex_stream {
 	struct rwa_buffer *buffer;   /* NULL: nothing bound at this index */
@@ -733,6 +747,66 @@ struct rwa_draw {
 	unsigned discard;
 	/* { r, g, b, a } of -setBlendColorRed:green:blue:alpha:, or NULL for {0, 0, 0, 0}. */
 	const float *blend_color;
+
+	unsigned provoking_vertex_mode;      /* MTLProvokingVertexMode: 0 first, 1 last */
+	unsigned viewport_transform_disabled;   /* 0 is Metal's default transform */
+	unsigned primitive_restart_mode;     /* 0 Metal default, 1 disabled, 2 enabled */
+	unsigned resolve_yinvert_mask;       /* bit i: resolve i reads the source bottom-up */
+
+	/* The pass-level GL compatibility state. `openGLModeEnabled` exists on both the
+	 * pipeline descriptor and the render pass descriptor, and AppleMetalGLRenderer writes
+	 * both; the measured clipping behaviour belongs to the pass. The pipeline field in
+	 * rwa_render_shape remains part of the pipeline description, while this field selects
+	 * the clip volume of the draw. GLD has already folded the matching depth mapping into
+	 * the viewport coefficients it passes.
+	 *
+	 * `point_coord_yflip_enabled` is the pass descriptor's initial value as overridden by
+	 * -setPointCoordYFlipEnabled:. It vertically reverses gl_PointCoord/[[point_coord]].
+	 *
+	 * `alpha_test_reference` is -setAlphaTestReferenceValue:'s dynamic value. Metal keeps
+	 * it on the encoder even though the test itself is pipeline state, so it rides in the
+	 * draw like the stencil reference.
+	 */
+	unsigned pass_opengl_mode_enabled;
+	unsigned point_coord_yflip_enabled;
+	float alpha_test_reference;
+
+	/*
+	 * The stencil attachment when it is NOT the texture `depth` carries. Metal's pass
+	 * descriptor allows two different textures here -- a Depth32Float on the depth
+	 * attachment and a Stencil8 on the stencil attachment is an ordinary shape, and
+	 * Unity's main scene passes are built exactly so. NULL means what it always has:
+	 * the attachment in `depth` carries every aspect the pass tests.
+	 *
+	 * The GPU this renders on keeps stencil nowhere but beside a depth channel, so a
+	 * pass of two textures cannot map onto two hardware buffers: the depth texture is
+	 * the zsbuf (its own storage is the combined format -- see texture_make -- so the
+	 * depth aspect of the pass is honoured exactly), and the stencil aspects of the
+	 * pass -- the clear value, the reference, the test and the writes -- all operate
+	 * on the stencil channel of THAT SAME memory. What does not happen yet is the
+	 * aspect copy that would move stencil bytes between the two textures at the pass
+	 * boundaries: stencil written by an earlier stencil-only pass is not seen here,
+	 * and stencil written here is not seen by a later one. That is a deliberate
+	 * staging, not a reading of Metal: the copy needs a shader of its own (whole-texel
+	 * copies would carry the wrong aspect's bytes into the other), and which copies
+	 * are worth their cost is a question only the game's real load and store actions
+	 * answer. APPENDED, for the reason every field above is.
+	 */
+	struct rwa_texture *stencil;
+
+	/*
+	 * Dynamic rasterizer state from MTLRenderCommandEncoder: -setCullMode:,
+	 * -setFrontFacingWinding:, -setTriangleFillMode:, and -setDepthBias:slopeScale:clamp:.
+	 * Zero-initialisation matches Metal's encoder defaults (MTLCullModeNone,
+	 * MTLWindingClockwise, MTLTriangleFillModeFill, and zero bias/slope/clamp).
+	 * Appended at the tail to preserve every existing field offset.
+	 */
+	unsigned cull_mode;
+	unsigned front_facing_winding;
+	unsigned triangle_fill_mode;
+	float depth_bias;
+	float depth_bias_slope_scale;
+	float depth_bias_clamp;
 };
 
 int rwa_render_clear(struct rwa_device *, const struct rwa_draw *, char *, size_t);

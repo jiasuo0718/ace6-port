@@ -476,6 +476,83 @@ rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
  */
 int rwa_texture_thumbnail(struct rwa_texture *texture, unsigned w, unsigned h, uint8_t *rgba);
 
+/* ANNIBALE_THUMB_RAW=1: the bytes of a thumbed texture, every level of the first layer,
+ * written as binary files into the process's temporary directory, for the host to pull with
+ * tools/k90auto/fetch.py and decode. The thumbnail refuses compressed formats and shrinks the
+ * rest to 32x32, and for the noise textures the sky pipelines sample, the bytes themselves are
+ * the question; the log ring would never hold a full-size texture, but the filesystem holds
+ * any number of them. One line in the log per texture names the manifest path; the manifest
+ * text file carries the Metal and pipe formats, the level geometry and the stride every level
+ * was mapped at. Written once per texture object.
+ */
+#define RAW_DUMP_ONCE 96
+
+static void
+raw_dump_texture(struct rwa_texture *texture)
+{
+   static const void *done[RAW_DUMP_ONCE];
+   static unsigned count;
+   static int wanted = -1;
+   struct pipe_context *pipe = texture->device->pipe;
+
+   if (wanted < 0)
+      wanted = getenv("ANNIBALE_THUMB_RAW") != NULL;
+   if (!wanted)
+      return;
+   for (unsigned i = 0; i < count; i++)
+      if (done[i] == texture)
+         return;
+   const char *tmp = getenv("TMPDIR");
+   if (!tmp || !*tmp)
+      tmp = "/tmp/";
+   char base[256];
+   snprintf(base, sizeof(base), "%s/annibale-raw-%p", tmp, (void *)texture);
+   char manifest_path[300];
+   snprintf(manifest_path, sizeof(manifest_path), "%s.txt", base);
+   FILE *manifest = fopen(manifest_path, "w");
+   if (!manifest) {
+      printf("rwa raw %p: %s not writable\n", (void *)texture, manifest_path);
+      return;
+   }
+   fprintf(manifest, "mtl %s\npipe %s\nwidth %u\nheight %u\nlevels %u\ncompressed %u\n",
+           texture->format_name, util_format_name(texture->res->format), texture->res->width0,
+           texture->res->height0, texture->res->last_level + 1,
+           util_format_is_compressed(texture->res->format) ? 1 : 0);
+   printf("rwa raw %p: %s %s %ux%u levels %u -> %s\n", (void *)texture, texture->format_name,
+          util_format_name(texture->res->format), texture->res->width0, texture->res->height0,
+          texture->res->last_level + 1, manifest_path);
+   for (unsigned level = 0; level < texture->res->last_level + 1; level++) {
+      unsigned width = u_minify(texture->res->width0, level);
+      unsigned height = u_minify(texture->res->height0, level);
+      struct pipe_box box;
+      struct pipe_transfer *xfer = NULL;
+
+      u_box_2d(0, 0, width, height, &box);
+      const uint8_t *map = pipe->texture_map(pipe, texture->res, level, PIPE_MAP_READ, &box, &xfer);
+      if (!map) {
+         fprintf(manifest, "level %u unmapped\n", level);
+         continue;
+      }
+      unsigned rows = util_format_get_nblocksy(texture->res->format, height);
+      size_t bytes = xfer->stride * (size_t)rows;
+      char path[300];
+      snprintf(path, sizeof(path), "%s-L%u.bin", base, level);
+      FILE *out = fopen(path, "w");
+      if (out) {
+         fwrite(map, 1, bytes, out);
+         fclose(out);
+         fprintf(manifest, "level %u width %u height %u stride %u rows %u bytes %zu file %s\n",
+                 level, width, height, xfer->stride, rows, bytes, path);
+      } else {
+         fprintf(manifest, "level %u unwritten\n", level);
+      }
+      pipe->texture_unmap(pipe, xfer);
+   }
+   fclose(manifest);
+   if (count < RAW_DUMP_ONCE)
+      done[count++] = texture;
+}
+
 int
 rwa_texture_thumbnail(struct rwa_texture *texture, unsigned w, unsigned h, uint8_t *rgba)
 {
@@ -490,6 +567,7 @@ rwa_texture_thumbnail(struct rwa_texture *texture, unsigned w, unsigned h, uint8
    char why[64];
 
    bool depth = format_is_depth_stencil(texture->res->format);
+   raw_dump_texture(texture);
    if ((depth && !format_has_depth(texture->res->format)) ||
        texture->res->nr_samples > 1 || util_format_is_compressed(format) ||
        !resource_level(texture, &level, why, sizeof(why)))

@@ -350,14 +350,11 @@ translate_body(struct air_ctx *c)
          const struct air_inst *in = blk->insts[i];
          if (in->op != AIR_OP_PHI || in->base.type->kind == AIR_TYPE_POINTER)
             continue;
-         /* A phi of an AGGREGATE, named here rather than by whatever notices
-          * the consequence further down. A struct is a tree of values in this
-          * translator and never a NIR value, so there is no register to carry
-          * one across an edge; the honest form would be one phi per member,
-          * which this does not build. Until it was named, a register of ZERO
-          * bits was declared for it and the module failed later with
-          * "a returned struct that was never built" -- true of the module, and
-          * not what is wrong with it.
+         /* A phi of an AGGREGATE is a tree of register trees: the aggregate
+          * itself is never a NIR value, so decl_agg_phi_regs gives every scalar
+          * or vector member a register of its own and the predecessor-edge
+          * stores walk the same tree. A pointer inside the aggregate is still
+          * refused here, because a pointer has no bits to carry in a register.
           */
          if (in->base.type->kind == AIR_TYPE_STRUCT ||
              in->base.type->kind == AIR_TYPE_ARRAY) {

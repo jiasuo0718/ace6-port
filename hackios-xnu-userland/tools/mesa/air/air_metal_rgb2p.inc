@@ -298,7 +298,7 @@ rgb2p_compute_state(struct rwa_device *device, unsigned format, unsigned kind,
    if (*saved) return *saved;
    nir_shader *nir = kind == 2 ? rgb2p_sample_shader(device->nir_options, format)
                                : rgb2p_conversion_shader(device->nir_options, format, kind == 0);
-   finalize_for_gallium(nir, device->screen);
+   finalize_for_gallium(nir, device->screen, device->software);
    struct pipe_compute_state state = {.ir_type = PIPE_SHADER_IR_NIR, .prog = nir};
    *saved = device->pipe->create_compute_state(device->pipe, &state);
    if (!*saved) say(why, why_size, "the GPU would not compile RGB2P plane conversion");

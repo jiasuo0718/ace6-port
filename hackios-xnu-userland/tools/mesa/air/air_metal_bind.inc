@@ -85,44 +85,6 @@ base_type_name(nir_alu_type type)
    }
 }
 
-/* The slot's kind as MTLTextureType, which is the number rwa_texture_shape.type takes.
- *
- * One table, read by the two callers that must agree: texture_fits, which refuses a
- * bound texture whose type is not this number, and rwa_module_textures, which reports
- * this number so a caller can ask for a texture that fits. The mismatch the sweep in
- * userland/src/metal_drv_test.m measured came from a caller having no way to ask; two
- * tables pointing opposite ways would have been the next way to get it wrong.
- *
- * False when the dimension has no Metal spelling at all -- a kind no AIR module can
- * declare, which is refused by name rather than compared against.
- */
-static bool
-metal_texture_type(enum glsl_sampler_dim dim, bool is_array, unsigned *out)
-{
-   switch (dim) {
-   case GLSL_SAMPLER_DIM_1D:
-      *out = is_array ? RWA_TYPE_1D_ARRAY : RWA_TYPE_1D;
-      return true;
-   case GLSL_SAMPLER_DIM_2D:
-      *out = is_array ? RWA_TYPE_2D_ARRAY : RWA_TYPE_2D;
-      return true;
-   case GLSL_SAMPLER_DIM_3D:
-      *out = RWA_TYPE_3D;
-      return true;
-   case GLSL_SAMPLER_DIM_CUBE:
-      *out = is_array ? RWA_TYPE_CUBE_ARRAY : RWA_TYPE_CUBE;
-      return true;
-   case GLSL_SAMPLER_DIM_MS:
-      *out = is_array ? RWA_TYPE_2D_MULTISAMPLE_ARRAY : RWA_TYPE_2D_MULTISAMPLE;
-      return true;
-   case GLSL_SAMPLER_DIM_BUF:
-      *out = RWA_TYPE_TEXTURE_BUFFER;
-      return true;
-   default:
-      return false;
-   }
-}
-
 /*
  * What element type the shader asks of a slot, and in whose words -- Apple's declaration
  * first, the translated instructions only where there is none.
@@ -162,51 +124,23 @@ slot_element(const struct rwa_slot *s, nir_alu_type *type, const char **word,
 }
 
 /*
- * Whether the texture the caller bound is the texture the shader declared.
+ * Whether the texture the caller bound can serve what the shader declared.
  *
- * Metal checks this itself: a texture2d<float> parameter takes neither a 3D texture nor
- * an integer format, and a driver that let either through would be the lenient one. The
- * reason to check rather than trust is in docs/air.md section 5 -- with a 2D texture
- * bound where three shaders sample a 3D one, all three "passed", and only a real 4x4x4
- * texture turned their answers into evidence. A shape that is almost right is the
- * failure that reads like a result.
+ * Metal does not make every sampled type mismatch a failed draw: the 2026-12-17 native
+ * matrix has arrays crossing inside the 1D, 2D and cube families, and zero samples across
+ * those families. A texture the shader writes stays strict here until writes have their
+ * own native matrix. The element type remains strict: a texture2d<float> parameter does
+ * not take an integer format. The reason to check rather than trust is in docs/air.md
+ * section 5 -- with a 2D texture bound where three shaders sample a 3D one, all three
+ * "passed", and only a real 4x4x4 texture turned their answers into evidence. A shape
+ * that is almost right is the failure that reads like a result.
  */
 static bool
 texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *name,
-             unsigned index, char *why, size_t why_size)
+             unsigned index, bool stored, char *why, size_t why_size)
 {
    if (!s->shape_known)
       return true;   /* a computed binding: nothing was declared to compare against */
-
-   /*
-    * A COMPARISON NEEDS A DEPTH TEXTURE, and this is Metal's own rule rather than a
-    * caution: sample_compare is declared on depth2d and depth2d_array and on nothing
-    * else, so a colour texture bound under one is a caller's mistake and Metal itself
-    * catches it.
-    *
-    * It is checked here because the Adreno does not. The first device run of
-    * tools/air/sampcheck.py's comparison cases put a shadow sample over an
-    * r32g32b32a32_float texture, which is what the harness bound, and every case came
-    * back with THE TEXEL -- 101 where a comparison must answer 0 or 1, and for
-    * compare_func::always and compare_func::never too, which no compare function and no
-    * clamped reference can explain. The chain above it was all correct and the device
-    * log says so: ir3 emitted the shadow form (`samgq.s ... s#0, t#0`), air_run reported
-    * `APPLIED (a shadow sample reads this slot)` for all 32, and fd6_sampler_state_create
-    * writes A6XX_TEX_SAMP_1_COMPARE_FUNC whenever compare_mode is set. The texture unit
-    * does the comparison in its depth path and a colour format never enters it.
-    *
-    * A shadow lookup that answers the texel instead of 0 or 1 is the exact shape of
-    * wrongness this port refuses on principle, and the hardware will not say no, so the
-    * library does.
-    */
-   if (s->shadow && !format_is_depth_stencil(t->res->format)) {
-      say(why, why_size, "%s samples texture %u with a comparison and the texture bound "
-                         "there is %s, which is a colour format: Metal declares "
-                         "sample_compare on depth2d alone, and this GPU answers a "
-                         "comparison of a colour texture with the texel instead of 0 or 1",
-          name, index, t->format_name);
-      return false;
-   }
 
    /* Compared as MTLTextureType numbers, in the one direction metal_texture_type goes:
     * the bound texture's type is already Metal's own, so mapping the DECLARATION to
@@ -220,13 +154,25 @@ texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *
           shader_texture_name(s->dim, s->is_array));
       return false;
    }
-   if (declared != t->shape.type) {
+   enum rwa_texture_shape_match match = texture_shape_match(t, s);
+   bool mismatch = match == RWA_TEXTURE_SHAPE_UNSUPPORTED ||
+                   (stored && match != RWA_TEXTURE_SHAPE_EXACT);
+
+   if (mismatch) {
       say(why, why_size, "%s declares texture %u as a %s and the texture bound there is a "
                          "%s", name, index, shader_texture_name(s->dim, s->is_array),
           texture_type_name(t->shape.type));
       return false;
    }
+   if (match == RWA_TEXTURE_SHAPE_ZERO)
+      return true;
 
+   /* Metal does not fail a comparison that finds a colour texture bound under a
+    * depth2d. The 2026-12-18 native probe bound RGBA8Unorm and RGBA8Unorm_sRGB
+    * textures there; every compare function and reference returned the converted
+    * texel and the command buffer completed. Adreno's texture unit answers the
+    * same way when the shadow form reaches it, so the binding goes through.
+    */
    /* The element type, which Metal writes into the shader's own type and the API into
     * the pixel format. Integer formats are exactly the ones a shader must read as
     * integers: the bits of a float read as a uint, or a uint fed through a format's
@@ -452,7 +398,7 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
                                "MTLTextureUsageShaderRead", name, r->index);
             return -1;
          }
-         if (!texture_fits(t, &slots[r->index], name, r->index, why, why_size))
+         if (!texture_fits(t, &slots[r->index], name, r->index, stored, why, why_size))
             return -1;
          break;
       }
@@ -805,6 +751,14 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (!t) {   /* nullable and unbound: check_bindings let it through */
             num_views = MAX2(num_views, r->index + 1);
             break;
+         }
+         unsigned zero_type = 0;
+         if (slots[r->index].shape_known &&
+             metal_texture_type(slots[r->index].dim, slots[r->index].is_array, &zero_type) &&
+             texture_shape_match(t, &slots[r->index]) == RWA_TEXTURE_SHAPE_ZERO) {
+            t = null_texture_for_type(device, zero_type, why, why_size);
+            if (!t)
+               return -1;
          }
          if (t->chroma && rgb2p_format(t->shape.pixel_format) && !rgb2p_full(t->shape.pixel_format))
             rgb2p_samples |= 1u << r->index;

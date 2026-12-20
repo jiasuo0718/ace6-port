@@ -1001,7 +1001,31 @@ build_vertex_state(const struct air_shader_info *vinfo,
  * driver steals the NIR it is given, so what this library frees at destroy must be its
  * own copy and not the driver's.
  */
+struct rwa_filter_pair {
+   unsigned texture, sampler;
+};
+
+struct rwa_alpha_state_entry {
+   uint64_t source_serial;
+   uint64_t tick;
+   uint32_t ref_bits;
+   bool no_write;
+   void *cso;
+};
+
+struct rwa_rast_state_entry {
+   uint64_t tick;
+   uint32_t flags;
+   uint32_t bias_bits;
+   uint32_t slope_bits;
+   uint32_t clamp_bits;
+   void *cso;
+};
+
 struct rwa_render {
+   unsigned filter_count, filter_slot;
+   struct rwa_filter_pair *filter_pairs;
+   float *filter_data;
    struct rwa_device *device;
    void *mem_ctx;
 
@@ -1024,13 +1048,30 @@ struct rwa_render {
    /* the compiled state, made once: a render pipeline has a fixed shape, so unlike a
     * compute state there is no threadgroup size to recompile for
     */
-   void *vs_cso, *fs_cso;
+   void *vs_cso, *vs_window_cso, *fs_cso;
    nir_shader *fragment_nir;
-   void *yuv_fs_cso;
-   struct rwa_yuv_key yuv;
+   bool uses_point_coord;
+   void *pointflip_fs_cso;
+   /* The texture-format variants, indexed by point-coordinate orientation. Keys are
+    * kept per slot because the two orientation variants may otherwise have different
+    * sampler layouts in use during one pass.
+    */
+   void *yuv_fs_cso[2];
+   struct rwa_yuv_key yuv[2];
    struct rwa_vertex_cso_entry *cached_vcso_entry;
-   void *blend, *dsa, *rast, *velem;
-   void *rast_scissor;                /* the same state with scissor enabled */
+   void *blend, *dsa, *velem;
+   struct pipe_depth_stencil_alpha_state dsa_state;
+   unsigned alpha_func;
+   uint64_t alpha_tick;
+   struct rwa_alpha_state_entry alpha_states[8];
+   /* Pipeline-fixed rasterizer properties and an 8-slot LRU cache of Gallium rasterizer
+    * CSOs keyed by dynamic encoder state (GL clip volume, provoking vertex, scissor, cull
+    * mode, front-facing winding, fill mode, and depth bias).
+    */
+   unsigned rast_clip_planes;
+   bool rast_multisample;
+   uint64_t rast_tick;
+   struct rwa_rast_state_entry rast_states[8];
    struct pipe_resource *vbuf;        /* the full-screen quad, for the generated stage */
 
    /* What the vertex descriptor was turned into, empty for a stage that fetches no

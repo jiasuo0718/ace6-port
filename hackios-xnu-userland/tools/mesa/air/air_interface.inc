@@ -211,6 +211,51 @@ make_io_var(struct air_ctx *c, nir_variable_mode mode, const struct air_type *t,
    return var;
 }
 
+/* Metal links an interpolated value by the NAME inside its user(...) attribute: a
+ * fragment input user(TEXCOORD4) reads what the vertex stage wrote to user(TEXCOORD4),
+ * wherever either sits in its own struct. Numbering the slots in declaration order on
+ * each side independently links input number k to output number k instead, which is off
+ * by one wherever the consumer's set is not a prefix of the producer's -- measured on
+ * the phone, not reasoned: a fragment reading TEXCOORD1/2/3/4/8 of a vertex writing
+ * TEXCOORD0..8 received every input shifted one output down, and the sky's colour --
+ * computed in the vertex stage and correct there -- never reached the fragment shader.
+ * Numbering by the index inside the name instead links no better: COLOR0 and TEXCOORD0
+ * share index 0, and Genshin's interface shaders carry exactly that pair.
+ *
+ * The slots here therefore stay declaration-ordered and dense, which neither wastes VPC
+ * locations on sparse semantic indices nor collides, and the agreement the link needs is
+ * made where both sides are visible: rwa_render_create_linked rewrites the fragment
+ * inputs' locations to the slots of the same-named vertex outputs before the stage is
+ * compiled (air_metal_render_create.inc), which is the pipeline-time link docs/air.md 7.5
+ * scopes out.
+ */
+static unsigned
+varying_slot(const char *name, unsigned *next_varying)
+{
+   (void)name;
+   return VARYING_SLOT_VAR0 + (*next_varying)++;
+}
+
+/* The two sides spell one semantic two ways: the vertex output's air.vertex_output
+ * carries the bare name (TEXCOORD4) and the fragment input's air.fragment_input the
+ * whole attribute (user(TEXCOORD4)). What the link matches is the name inside, so that
+ * is what the table keeps.
+ */
+static const char *
+varying_semantic_name(void *mem_ctx, const char *name)
+{
+   if (!name)
+      return NULL;
+   size_t len = strlen(name);
+   if (len > 6 && !strncmp(name, "user(", 5) && name[len - 1] == ')') {
+      char *inner = ralloc_size(mem_ctx, len - 5);
+      memcpy(inner, name + 5, len - 6);
+      inner[len - 6] = '\0';
+      return inner;
+   }
+   return name;
+}
+
 /* fragment inputs and vertex outputs take the slots in the order they appear;
  * the runtime links the two sides by name (docs/air.md section 7.5)
  */
@@ -222,7 +267,7 @@ add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
    info->varyings = reralloc(c->mem_ctx, info->varyings, struct air_varying,
                              info->num_varyings + 1);
    info->varyings[info->num_varyings++] = (struct air_varying) {
-      .name = name, .slot = slot, .components = comps,
+      .name = varying_semantic_name(c->mem_ctx, name), .slot = slot, .components = comps,
       .flat = md_key(node, "air.flat") >= 0,
       .centroid = md_key(node, "air.centroid") >= 0,
       .sample = md_key(node, "air.sample") >= 0,
@@ -469,7 +514,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
 
    if (md_key(node, "air.buffer") >= 0) {
       uint64_t as = 0, index = 0, size = 0;
-      md_key_int(node, "air.address_space", &as);
+      /* Legacy AIR can omit this key; its typed pointer carries the space. */
+      if (!md_key_int(node, "air.address_space", &as) && t->kind == AIR_TYPE_POINTER)
+         as = t->addrspace;
       md_key_int(node, "air.location_index", &index);
       md_key_int(node, "air.buffer_size", &size);
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
@@ -768,8 +815,21 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        */
       if (c->nir->info.stage == MESA_SHADER_VERTEX)
          return translate_vertex_attribute(c, node, param, t);
-      unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
-      const char *name = md_key_str(node, "air.arg_name");
+      /* The varying's name is the string the key carries -- the user(...) semantic the
+       * vertex stage's air.vertex_output spells the same way, which is what the
+       * pipeline-time link matches. air.arg_name is the argument's own spelling and can
+       * differ from it (a duplicate field name comes out mangled as name#0), so it is
+       * the fallback rather than the source.
+       */
+      const char *name = NULL;
+      int fk = md_key(node, "air.fragment_input");
+      if (fk < 0)
+         fk = md_key(node, "air.stage_in");
+      if (fk >= 0)
+         name = md_str(node, fk + 1);
+      if (!name)
+         name = md_key_str(node, "air.arg_name");
+      unsigned slot = varying_slot(name, next_varying);
       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);
       var->data.driver_location = c->nir->num_inputs++;
       if (md_key(node, "air.flat") >= 0)
@@ -842,8 +902,9 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    } else if (md_key(node, "air.viewport_array_index") >= 0) {
       location = VARYING_SLOT_VIEWPORT;
    } else if (md_key(node, "air.vertex_output") >= 0) {
-      location = VARYING_SLOT_VAR0 + (*next_varying)++;
-      add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location,
+      const char *varying_name = md_str(node, md_key(node, "air.vertex_output") + 1);
+      location = varying_slot(varying_name, next_varying);
+      add_varying(c, varying_name, location,
                   air_nir_components(t), node);
    } else {
       for (unsigned i = 0; i < node->num_ops; i++) {
@@ -900,4 +961,3 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    c->outputs[field].var = var;
    return true;
 }
-

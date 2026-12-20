@@ -24,6 +24,7 @@
  * reason in an NSError that an application will show a person.
  */
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -103,16 +104,26 @@ static inline __attribute__((unused)) void rwa_deferred_unlock_scope(int *u) { (
 #include "util/blend.h"
 #include "target-helpers/inline_sw_helper.h"
 #include "null/null_sw_winsys.h"
-#ifdef GALLIUM_FREEDRENO
-#include "freedreno/drm/freedreno_drm_public.h"
 /* for rwa_texture_from_surface: a resource over memory somebody else allocated is a
  * winsys_handle, and the one modifier an IOSurface of this port's kernel can carry is
- * linear (MINISURF has no tiling and no compression at all). */
+ * linear (MINISURF has no tiling and no compression at all). The software host build
+ * compiles the same validation paths even though its null winsys imports nothing. */
 #include "frontend/winsys_handle.h"
 #include "drm-uapi/drm_fourcc.h"
+#ifdef GALLIUM_FREEDRENO
+#include "freedreno/drm/freedreno_drm_public.h"
 #include "util/driconf.h"
 #include "util/xmlconfig.h"
 #include <xf86drm.h>
+#define rwa_drm_ioctl drmIoctl
+#else
+static int
+rwa_drm_ioctl(int fd, unsigned long request, void *arg)
+{
+   (void)fd; (void)request; (void)arg;
+   errno = ENOSYS;
+   return -1;
+}
 #endif
 #include "util/format/u_format.h"
 #include "util/half_float.h"
@@ -175,7 +186,7 @@ struct rwa_sampler {
    struct rwa_device *device;
    void *cso;           /* no comparison: what a plain sample() wants */
    void *cso_compare;   /* the same state with the comparison switched on */
-   bool cubic;
+   bool cubic, linear_level_zero;
 };
 
 /* What a kernel does with texture slot n, from both of the frontend's answers.
@@ -403,8 +414,12 @@ rwa_device_open(char *why, size_t why_size)
    }
 #endif
 
-   if (!device->screen)
-      device->screen = sw_screen_create(null_sw_create());
+   if (!device->screen) {
+      const char *software_driver = debug_get_option("GALLIUM_DRIVER", "softpipe");
+      if (!software_driver[0])
+         software_driver = "softpipe";
+      device->screen = sw_screen_create_named(null_sw_create(), software_driver);
+   }
    if (!device->screen) {
       say(why, why_size, "no Gallium screen could be created at all");
       goto fail;
@@ -514,9 +529,15 @@ rwa_device_close(struct rwa_device *device)
    rwa_deferred_drain_locked(device);
    state_release(device);
    rgb2p_device_close(device);
+   for (unsigned i = 0; i < ARRAY_SIZE(device->rotation_csos); i++) {
+      if (device->rotation_csos[i])
+         device->pipe->delete_compute_state(device->pipe, device->rotation_csos[i]);
+   }
    rwa_vertex_cso_cache_destroy(device);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
+   for (unsigned i = 0; i < ARRAY_SIZE(device->null_textures); i++)
+      rwa_texture_destroy(device->null_textures[i]);
    pipe_resource_reference(&device->null_ssbo, NULL);
    pipe_resource_reference(&device->null_ubo, NULL);
    pipe_resource_reference(&device->quad_vbuf, NULL);
@@ -807,10 +828,16 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_
 #include "air_metal_nircache.inc"
 #include "air_metal_compute.inc"
 
+#include "air_metal_texture_shape.inc"
 #include "air_metal_bind.inc"
 #include "air_metal_dispatch.inc"
 #include "air_metal_reflect_vertex.inc"
+#include "air_metal_pointcoord.inc"
+#include "air_metal_windowspace.inc"
 #include "air_metal_vertex_cache.inc"
+#include "air_metal_offsets.inc"
+#include "air_metal_alpha.inc"
+#include "air_metal_rast.inc"
 #include "air_metal_render_create.inc"
 #include "air_metal_render_draw.inc"
 #include "air_metal_copy.inc"

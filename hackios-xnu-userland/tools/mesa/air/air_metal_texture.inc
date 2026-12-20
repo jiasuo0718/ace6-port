@@ -134,7 +134,7 @@ buffer_import_handle(struct rwa_device *device, const struct winsys_handle *whan
          pipe_resource_reference(&buffer->res, NULL);   /* the import closes the handle */
       else if (close_kms_on_fail) {
          struct { uint32_t handle, pad; } close = { whandle->handle, 0 };
-         drmIoctl(-1, _IOW('d', 0x09, close), &close);  /* DRM_IOCTL_GEM_CLOSE */
+         rwa_drm_ioctl(-1, _IOW('d', 0x09, close), &close);  /* DRM_IOCTL_GEM_CLOSE */
       }
       free(buffer);
       return NULL;
@@ -162,7 +162,7 @@ rwa_buffer_from_memory(struct rwa_device *device, void *bytes, size_t size, char
       say(why, why_size, "%zu bytes at %p are not whole 4 KB pages", size, bytes);
       return NULL;
    }
-   if (drmIoctl(-1, _IOWR('d', 0x7c, struct annibale_memory_request), &request) != 0) {
+   if (rwa_drm_ioctl(-1, _IOWR('d', 0x7c, struct annibale_memory_request), &request) != 0) {
       /* what kind of memory the kernel would not wire: its region, protection, tag and sharing */
       int error = errno;
       vm_address_t at = (vm_address_t)(uintptr_t)bytes;
@@ -584,9 +584,10 @@ void
 rwa_texture_set_view_slices(struct rwa_texture *texture, unsigned mtl_type,
                             unsigned first_slice, unsigned num_slices)
 {
-   if (!texture || !texture->res || mtl_type == RWA_TYPE_3D)
+   if (!texture || !texture->res)
       return;
-   unsigned max_layers = texture->res->array_size ? texture->res->array_size : 1u;
+   unsigned max_layers = mtl_type == RWA_TYPE_3D ? texture->res->depth0
+      : texture->res->array_size ? texture->res->array_size : 1u;
    unsigned base = texture->first_layer + first_slice;
    if (base >= max_layers)
       return;

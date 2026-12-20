@@ -456,28 +456,72 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
    if (depth_stencil)
       write = false;
 
+   /* Metal's stencil-only format has no storage on this GPU: stencil exists on an Adreno
+    * only beside a depth channel, which is why fd_pipe2depth (freedreno_util.c) answers
+    * Z16, the Z24/32-plus-S8 combinations and nothing for PIPE_FORMAT_S8_UINT, and why
+    * every Stencil8 texture Genshin asked for -- the full-screen one of its main passes
+    * included -- came back refused no matter what its usage said. What the hardware does
+    * have is the combined formats, so that is the storage here: one texel carries a depth
+    * channel nothing writes and the stencil byte the pass tests, exactly the arrangement
+    * GL drivers make of the same silicon. The substitution is in the resource alone. The
+    * shape the caller sees keeps pixel format 253, so the pipeline check still compares
+    * stencil against stencil; the aspect readback already goes through util_format's
+    * unpackers, where unpack_s_8uint of the combined format is the same byte. Sampling is
+    * the one use that cannot be honest -- a stencil sample on Metal reads the byte and a
+    * sampler of this storage reads depth -- so the texture is never given the sampler
+    * binding, and a shader that does bind it is refused at the draw with that sentence. */
+   bool stencil_only = fmt->pipe == PIPE_FORMAT_S8_UINT;
+   /* Depth32Float takes the same storage, and for the other half of one reason: Metal
+    * lets a pass carry its depth and stencil in TWO textures (a Depth32Float beside a
+    * Stencil8 is Unity's main scene pass), while this GPU keeps stencil nowhere but in
+    * a combined depth texel. The pass's zsbuf is the depth texture, so a Depth32Float
+    * texture that may ever share a pass with a stencil attachment has to have the
+    * stencil channel in its memory already -- and which ones may is not written in any
+    * usage bit, so every one does. The cost is memory and bandwidth: eight bytes a
+    * texel where four would do for depth alone. Sampling and aspect reads are
+    * unaffected, the depth channel of the combined format being the same float either
+    * way. Z32_FLOAT_S8X24_UINT rather than the Z24 combination: it is Metal's own
+    * Depth32Float_Stencil8, the one combined format this library has already allocated
+    * and rendered with, where the Z24 spelling has never existed in a Metal texture. */
+   bool depth32 = fmt->pipe == PIPE_FORMAT_Z32_FLOAT;
+   enum pipe_format storage_format =
+      (stencil_only || depth32) ? PIPE_FORMAT_Z32_FLOAT_S8X24_UINT : fmt->pipe;
+   if (stencil_only)
+      read = false;
+
    /* A compressed texture is written by the processor or by a blit from a buffer and only
-    * sampled: freedreno has no image or render target binding for a block format. A PVRTC
-    * texture is RGBA8 here but keeps Metal's rule, since neither a shader nor a pass could
-    * write it as blocks. */
+    * sampled: freedreno has no image or render target binding for a block format, and Metal
+    * has none either -- a pipeline whose colour attachment is a compressed format fails its
+    * own validation on an Apple GPU ("MTLPixelFormatASTC_4x4_sRGB is not color renderable"),
+    * and MSL has no writable compressed texture. What Metal does NOT do is refuse the
+    * texture at creation: the usage matrix measured on an M5 (docs/analysis/
+    * 2026-12-18-rca-g46-genshin-residual-rendering.md) creates every compressed format with
+    * every usage, ShaderWrite and RenderTarget bits included, on the release driver and
+    * under the validation layer alike. Unity marks its ordinary sampled textures 0x15, so
+    * refusing the combination here cost Genshin most of its compressed images. The usage
+    * bits are therefore honoured the way Metal honours them: the texture is created, and
+    * the bindings it could never use are simply not asked for -- a pass that does attach it
+    * fails later, at the pipeline the way Metal's does. A PVRTC texture is RGBA8 here but
+    * keeps the same rule, since neither a shader nor a pass could write it as blocks. */
    bool compressed = util_format_is_compressed(fmt->pipe) || pvrtc;
-   if (compressed && (shape->usage & (RWA_USAGE_SHADER_WRITE | RWA_USAGE_RENDER_TARGET))) {
-      say(why, why_size, "a %s of %s with MTLTextureUsageShaderWrite or RenderTarget: a "
-                         "compressed format can only be sampled", type_name, fmt->name);
-      return NULL;
-   }
    if (compressed)
       write = false;
 
    unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
                    (write ? PIPE_BIND_SHADER_IMAGE : 0) |
-                   ((shape->usage & RWA_USAGE_RENDER_TARGET) || (!compressed && !shape->usage)
+                   (!compressed && ((shape->usage & RWA_USAGE_RENDER_TARGET) || !shape->usage)
                        ? (depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET)
                        : 0);
    if (!bind) {
-      bind = PIPE_BIND_SAMPLER_VIEW;
-      read = true;
+      if (stencil_only) {
+         bind = PIPE_BIND_DEPTH_STENCIL;
+      } else {
+         bind = PIPE_BIND_SAMPLER_VIEW;
+         read = true;
+      }
    }
+   if (stencil_only)
+      bind &= ~PIPE_BIND_SAMPLER_VIEW;
 
    /* Gallium counts a texture that is not multisampled as zero samples, not one,
     * everywhere a sample count is asked for -- and the difference is not cosmetic here.
@@ -501,10 +545,30 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
    if (!depth_stencil && !compressed &&
        !(bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHADER_IMAGE)) &&
        (!import || (import->row_bytes % 64 == 0 && import->offset % 64 == 0)) &&
-       device->screen->is_format_supported(device->screen, fmt->pipe, target,
+       device->screen->is_format_supported(device->screen, storage_format, target,
                                            query_samples, query_samples,
                                            bind | PIPE_BIND_RENDER_TARGET)) {
       bind |= PIPE_BIND_RENDER_TARGET;
+   }
+
+   /* Metal creates a depth/stencil texture whatever its usage says (the same usage matrix:
+    * Stencil8 with 0x15 is a texture on an Apple GPU, on the release driver and under the
+    * validation layer alike). This GPU cannot always back the whole combination -- the
+    * Adreno does not sample a stencil aspect, so Stencil8 with usage 0x15, which asks for
+    * PIPE_BIND_SAMPLER_VIEW and PIPE_BIND_DEPTH_STENCIL together, came back refused as a
+    * whole texture and Genshin lost its stencil targets outright. The creation is therefore
+    * degraded rather than refused: the depth/stencil binding is the one the format exists
+    * for, the sampler binding is dropped, and a shader that does sample the texture is
+    * refused at the bind with its own sentence -- which is the use that cannot be honoured
+    * rather than every use. */
+   if (depth_stencil && (bind & PIPE_BIND_SAMPLER_VIEW) && (bind & PIPE_BIND_DEPTH_STENCIL) &&
+       !device->screen->is_format_supported(device->screen, storage_format, target,
+                                            query_samples, query_samples, bind) &&
+       device->screen->is_format_supported(device->screen, storage_format, target,
+                                           query_samples, query_samples,
+                                           bind & ~PIPE_BIND_SAMPLER_VIEW)) {
+      bind &= ~PIPE_BIND_SAMPLER_VIEW;
+      read = false;
    }
 
    /* Asked before it is allocated, so that a format the driver does not do for this
@@ -516,7 +580,8 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
     * is (softpipe/sp_screen.c: "if (sample_count > 1) return false", and
     * caps->fake_sw_msaa, which asks the frontend to pretend with one sample).
     */
-   if (!device->screen->is_format_supported(device->screen, fmt->pipe, target,
+
+   if (!device->screen->is_format_supported(device->screen, storage_format, target,
                                             query_samples, query_samples, bind)) {
       char ms[48] = "";
       if (query_samples)
@@ -544,7 +609,7 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
    texture->imported = import != NULL;
 
    struct pipe_resource templ = {
-      .target = target, .format = fmt->pipe,
+      .target = target, .format = storage_format,
       .width0 = width, .height0 = height, .depth0 = depth,
       .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
       .bind = bind, .usage = PIPE_USAGE_DEFAULT };

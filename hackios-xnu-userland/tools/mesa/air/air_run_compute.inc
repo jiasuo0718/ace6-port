@@ -437,7 +437,7 @@ sampler_for_slot(const struct air_shader_info *info, unsigned idx, bool unnormal
 
 static int
 dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
-                nir_shader *cs, const char *name, const char *how)
+                nir_shader *cs, const char *name, const char *how, bool software)
 {
    /* Metal's threadgroup size is a dispatch argument, not a shader constant,
     * so the frontend leaves it variable (docs/air.md section 7.4) and whoever
@@ -454,7 +454,7 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
    cs->info.workgroup_size[2] = block[2];
    cs->info.workgroup_size_variable = false;
 
-   finalize_for_gallium(cs, screen);
+   finalize_for_gallium(cs, screen, software);
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
    if (!pipe) {
       fprintf(stderr, "air_run: no context for a kernel\n");

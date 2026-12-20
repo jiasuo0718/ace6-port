@@ -548,8 +548,13 @@ main(int argc, char **argv)
       }
    }
 #endif
-   if (!screen)
-      screen = sw_screen_create(null_sw_create());
+   bool software = screen == NULL;
+   if (!screen) {
+      const char *software_driver = debug_get_option("GALLIUM_DRIVER", "softpipe");
+      if (!software_driver[0])
+         software_driver = "softpipe";
+      screen = sw_screen_create_named(null_sw_create(), software_driver);
+   }
    if (!screen) {
       fprintf(stderr, "air_run: no gallium screen\n");
       return 1;
@@ -579,7 +584,7 @@ main(int argc, char **argv)
       return 1;
    }
    if (info.stage == MESA_SHADER_COMPUTE)
-      return dispatch_kernel(screen, &info, fs, name, how);
+      return dispatch_kernel(screen, &info, fs, name, how, software);
    if (info.stage != MESA_SHADER_FRAGMENT) {
       fprintf(stderr, "air_run: %s is a %s shader; only fragment shaders are drawn here\n",
               name, _mesa_shader_stage_to_string(info.stage));
@@ -766,7 +771,7 @@ main(int argc, char **argv)
       return 1;
    }
 
-   finalize_for_gallium(fs, screen);
+   finalize_for_gallium(fs, screen, software);
 
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
 
@@ -1104,7 +1109,7 @@ main(int argc, char **argv)
    pipe->bind_vertex_elements_state(pipe, velem);
 
    nir_shader *vs = quad_vertex_shader(options, info.num_varyings);
-   finalize_for_gallium(vs, screen);
+   finalize_for_gallium(vs, screen, software);
    void *vs_cso = pipe->create_vs_state(pipe, &(struct pipe_shader_state){
       .type = PIPE_SHADER_IR_NIR, .ir.nir = vs,
    });

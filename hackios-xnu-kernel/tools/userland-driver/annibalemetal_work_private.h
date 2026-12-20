@@ -11,7 +11,8 @@
 enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 	                   RW_COPY_BUFFER_TEXTURE, RW_COPY_ERROR, RW_COPY_CLEAR,
 	                   RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, RW_COPY_FILL,
-	                   RW_COPY_SIGNAL_EVENT, RW_COPY_WAIT_EVENT };
+	                   RW_COPY_SIGNAL_EVENT, RW_COPY_WAIT_EVENT,
+	                   RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE };
 
 @protocol AnnibaleSharedEventSPI <NSObject>
 - (uint64_t)signaledValue;
@@ -47,6 +48,7 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 	 * two attachment descriptors over one texture and a pass that clears the depth and
 	 * keeps the stencil is ordinary. */
 	id depth;
+	id stencil;   /* the separate stencil attachment, when it is not `depth` (rwa_draw) */
 	id depthStencilState;
 	float clearDepth;
 	unsigned clearStencil;
@@ -65,6 +67,15 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 	BOOL hasScissorRect;
 	float blendColor[4];
 	BOOL hasBlendColor;
+	unsigned provokingVertexMode;
+	BOOL viewportTransformEnabled;
+	unsigned primitiveRestartMode;
+	unsigned resolveYInvertMask;
+	BOOL passOpenGLModeEnabled;
+	BOOL pointCoordYFlipEnabled;
+	float alphaTestReference;
+	unsigned cullMode, frontFacingWinding, triangleFillMode;
+	float depthBias, depthBiasSlopeScale, depthBiasClamp;
 	unsigned primitive, vertexStart, vertexCount;
 	/* the index buffer of an indexed draw and the three numbers that come with it in
 	 * the same Metal call; indexBuffer nil is -drawPrimitives:, and then vertexCount

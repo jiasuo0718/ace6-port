@@ -1,5 +1,17 @@
 /* Texture ownership, IOSurface properties and Metal texture operations, and the textures a buffer
  * makes over its own memory. */
+
+/* A texture's descriptor in one line, for the refusals this file makes itself. The compiler
+ * library puts the same line in front of its own refusals (texture_shape_summary). */
+static const char *
+rw_shape_text(const struct rwa_texture_shape *s, char *out, size_t size)
+{
+	snprintf(out, size, "pixel format %u, type %u, %ux%ux%u, %u levels, arrayLength %u, "
+		 "sampleCount %u, usage %#x", s->pixel_format, s->type, s->width, s->height, s->depth,
+		 s->mip_levels, s->array_length, s->sample_count, s->usage);
+	return out;
+}
+
 /* `-replaceRegion:` receives `MTLRegion` by value and reads six NSUInteger fields out of it. The
  * region is printed as six machine words before anything reads a field, because whether those six
  * words hold `origin.{x,y,z}` then `size.{width,height,depth}` is the question: a caller compiled
@@ -60,6 +72,12 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 
 @implementation AnnibaleMetalTexture
 
++ (instancetype)allocWithZone:(NSZone *)zone
+{
+	__atomic_add_fetch(&rw_textures_alive, 1, __ATOMIC_RELAXED);
+	return [super allocWithZone:zone];
+}
+
 + (void)load
 {
 	/* MTLTexture is what an application sees. MTLTextureImplementation is what Metal
@@ -105,9 +123,13 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 
 - (void)dealloc
 {
+	__atomic_sub_fetch(&rw_textures_alive, 1, __ATOMIC_RELAXED);
 	if (_texture != NULL) {
 		mesa.texture_destroy(_texture);
 		_texture = NULL;
+	}
+	if (_rotationStorage != NULL) {
+		mesa.texture_destroy(_rotationStorage);
 	}
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
@@ -234,6 +256,11 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 		region_words_suspect(_texture, (const uint64_t *)&region, bytes, (size_t)stride);
 
 	(void)image;
+	/* An Apple GPU reads a PVRTC level here as its blocks in Morton order whatever bytesPerRow
+	 * says (Metal's debug layer requires 0: "bytesPerRow must be 0 for %s"), and a stride of 0 is
+	 * how rwa_texture_write is told that order; a non-zero one would mean rows of blocks. */
+	if (_shape.pixel_format >= 160 && _shape.pixel_format <= 167)
+		stride = 0;
 	/* Counted here because rwa_texture_write lives in the compiler library, which this round
 	 * does not touch; this method is its only caller. */
 	__atomic_add_fetch(&hb_texwrite, 1, __ATOMIC_RELAXED);
@@ -331,7 +358,11 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	view = mesa.texture_view(_texture, (unsigned)format, first, num_levels, why,
 				 sizeof(why));
 	if (view == NULL) {
-		rw_print("texture view: %s\n", why);
+		char described[192];
+
+		rw_print("texture view as format %lu, type %lu, levels %u+%u of %s: %s\n",
+			 (unsigned long)format, (unsigned long)type, first, num_levels,
+			 rw_shape_text(&_shape, described, sizeof(described)), why);
 		return nil;
 	}
 	if (mesa.texture_set_view_slices != NULL) {
@@ -397,13 +428,29 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	NSUInteger layers = _shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray
 				? 6 * MAX(_shape.array_length, 1) : MAX(_shape.array_length, 1);
 
+	/* The type pairs a view may cross, measured on an M5 with macOS Metal's own
+	 * validation layer (docs/analysis/2026-12-18-rca-g46-genshin-residual-rendering.md
+	 * in the workspace): a 2D or 2DArray view of a cube or a cube array is legal there,
+	 * slice by slice, and so are the array pairs of one dimension. A cube-typed view is
+	 * legal too but only in whole cubes -- six slices at a time -- which the slice count
+	 * below already constrains. Rendering a cube face on native Metal needs no view at
+	 * all (the pass descriptor's slice picks the face); the view is how this driver
+	 * carries that face to the compiler library.
+	 */
 	BOOL type_ok = (type == _shape.type) ||
 		(type == MTLTextureType1D && _shape.type == MTLTextureType1DArray) ||
 		(type == MTLTextureType1DArray && _shape.type == MTLTextureType1D) ||
 		(type == MTLTextureType2D && _shape.type == MTLTextureType2DArray) ||
 		(type == MTLTextureType2DArray && _shape.type == MTLTextureType2D) ||
 		(type == MTLTextureTypeCube && _shape.type == MTLTextureTypeCubeArray) ||
-		(type == MTLTextureTypeCubeArray && _shape.type == MTLTextureTypeCube);
+		(type == MTLTextureTypeCubeArray && _shape.type == MTLTextureTypeCube) ||
+		(type == MTLTextureType2D &&
+		 (_shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray)) ||
+		(type == MTLTextureType2DArray &&
+		 (_shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray)) ||
+		(type == MTLTextureType2DMultisample && _shape.type == MTLTextureType2DMultisampleArray) ||
+		(type == MTLTextureType2D &&
+		 (_shape.type == MTLTextureType2DMultisample || _shape.type == MTLTextureType2DMultisampleArray));
 
 	if (!type_ok) {
 		rw_print("texture view: requested type %lu incompatible with texture type %u\n",
@@ -510,9 +557,14 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 }
 - (NSUInteger)protectionOptions  { return 0; }
 - (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; }
-/* Zero is "not rotated": this texture is not a rotated view of a display surface, which is
- * the only thing in Metal that sets this. */
-- (NSUInteger)rotation { return 0; }
+/* Rotation is set only for a display attachment with transposed IOSurface storage. */
+- (NSUInteger)rotation { return _rotationStorage != NULL ? 3 : 0; }
+- (struct rwa_texture *)annibaleRotationStorage { return _rotationStorage; }
+
+- (void)annibaleSetRotationStorage:(struct rwa_texture *)storage
+{
+	_rotationStorage = storage;
+}
 /*
  * The identifier an argument buffer would hold for this texture. This driver has no
  * argument buffers -- the device answers no to every tier of them -- and the compiler
@@ -554,7 +606,7 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 - (id)newTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset
 		   bytesPerRow:(NSUInteger)bytesPerRow
 {
-	char why[512] = { 0 };
+	char why[768] = { 0 };   /* the library's refusal starts with the whole descriptor */
 	struct rwa_texture_shape shape;
 	struct rwa_texture *texture;
 
@@ -737,6 +789,47 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 	return MAX([super deviceLinearReadOnlyTextureAlignmentBytes], 64);
 }
 
+- (id)newRotatedTextureWithShape:(const struct rwa_texture_shape *)logical
+                       iosurface:(void *)surface
+{
+	char why[768] = { 0 };
+	struct ann_surface selected;
+	struct rwa_texture_shape physical = *logical;
+	physical.width = logical->height;
+	physical.height = logical->width;
+	physical.usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	if (ann_surface_plane(surface, 0, (const struct ann_texture_shape *)&physical,
+	    &selected, NULL, why, sizeof(why)) != 0 ||
+	    selected.width != physical.width || selected.height != physical.height ||
+	    selected.planes != 0) {
+		rw_print("rotated framebuffer requires matching BGRA8 IOSurface storage: %s\n", why);
+		return nil;
+	}
+	int client_memory = 0;
+	struct rwa_texture *storage = ann_texture_for_surface(_mesa, &selected, 0,
+	    (const struct ann_texture_shape *)&physical, &client_memory, why, sizeof(why));
+	if (storage == NULL) {
+		rw_print("rotated framebuffer could not import its IOSurface: %s\n", why);
+		return nil;
+	}
+	struct rwa_texture_shape render = *logical;
+	render.usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	struct rwa_texture *texture = mesa.texture_create(_mesa, &render, why, sizeof(why));
+	if (texture == NULL) {
+		mesa.texture_destroy(storage);
+		rw_print("rotated framebuffer could not allocate its render texture: %s\n", why);
+		return nil;
+	}
+	AnnibaleMetalTexture *made = [[AnnibaleMetalTexture alloc] initWithAnnibaleDevice:self
+	    texture:texture shape:logical iosurface:surface plane:0];
+	if (made == nil) {
+		mesa.texture_destroy(storage);
+		return nil;
+	}
+	[made annibaleSetRotationStorage:storage];
+	return made;
+}
+
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
 	char why[768] = { 0 };
@@ -763,6 +856,26 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 	shape.mip_levels = (unsigned)[d mipmapLevelCount];
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
+	SEL rotationSelector = sel_registerName("rotation");
+	NSUInteger rotation = [d respondsToSelector:rotationSelector]
+	    ? ((NSUInteger (*)(id, SEL))objc_msgSend)(d, rotationSelector) : 0;
+	if (rotation != 0) {
+		SEL framebufferOnly = sel_registerName("framebufferOnly");
+		if (rotation != 3 || p != 0 || shape.pixel_format != MTLPixelFormatBGRA8Unorm ||
+		    shape.type != MTLTextureType2D || shape.depth != 1 || shape.array_length != 1 ||
+		    shape.mip_levels != 1 || shape.sample_count != 1 || d.width > UINT32_MAX ||
+		    d.height > UINT32_MAX || !(shape.usage & MTLTextureUsageRenderTarget) ||
+		    ![d respondsToSelector:framebufferOnly] ||
+		    !((BOOL (*)(id, SEL))objc_msgSend)(d, framebufferOnly) ||
+		    mesa.texture_rotate == NULL || mesa.texture_create == NULL) {
+			char described[192];
+
+			rw_print("unsupported rotated IOSurface descriptor: rotation %lu, %s\n",
+			    (unsigned long)rotation, rw_shape_text(&shape, described, sizeof(described)));
+			return nil;
+		}
+		return [self newRotatedTextureWithShape:&shape iosurface:s];
+	}
 	if (shape.pixel_format == 500 || shape.pixel_format == 505)
 		return rw_combined_yuv(self, d, s, p, &shape);
 	if (shape.pixel_format == 540 || shape.pixel_format == 542 || shape.pixel_format == 543 ||
@@ -770,7 +883,10 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 		return rw_combined_rgb2p(self, d, s, p, &shape);
 	if (ann_surface_plane(s, p, (const struct ann_texture_shape *)&shape, &took,
 	    &allocation_base, why, sizeof(why)) != 0) {
-		rw_print("surface plane %lu: %s\n", (unsigned long)p, why);
+		char described[192];
+
+		rw_print("surface plane %lu for %s: %s\n", (unsigned long)p,
+			 rw_shape_text(&shape, described, sizeof(described)), why);
 		return nil;
 	}
 	if (took.rowBytes % 64 != 0 || took.offset % 64 != 0) {
@@ -810,26 +926,48 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 @end
 
 /*
- * The colour attachment of a pass that names a level other than 0
- * (MTLRenderPassAttachmentDescriptor.level): a view of that one level, released by the
- * autorelease pool that releases the encoder, and kept as long as the work by the work's own
- * retain. CoreAnimation's glass draws its blur pyramid one level a pass; drawing every pass into
+ * The attachment of a pass, as the one subresource the pass really renders: Metal's pass
+ * descriptor names a texture plus a mip level plus ONE slice (the cube face, array layer or
+ * volume plane), and on an Apple GPU the texture itself is attached -- measured there with a
+ * cube texture at slices 0, 2 and 5, validation layer included. The compiler library renders
+ * exactly one layer of one level and wants the attachment to be a plain 2D shape, so the
+ * level and the slice are folded into a typed view here: one level, one slice, typed 2D (or
+ * 2DMultisample, which is what the sample count of a multisample pass requires). This is the
+ * same translation rw_attachment_level already did for the level alone; the slice half is
+ * what Genshin's reflection probes need, six face passes a frame, and its absence cost every
+ * one of those draws ("colour attachment 0 is a MTLTextureTypeCube").
+ *
+ * CoreAnimation's glass draws its blur pyramid one level a pass; drawing every pass into
  * level 0 cleared the level the next pass reads, and the glass came out empty
- * (kernel-12377-cmd47-bo40). A view that cannot be made leaves the texture itself.
+ * (kernel-12377-cmd47-bo40). A view that cannot be made leaves the texture itself, so the
+ * failure keeps the shape it had before. Released by the autorelease pool that releases the
+ * encoder, and kept as long as the work by the work's own retain.
  */
 static id
-rw_attachment_level(id texture, NSUInteger level)
+rw_attachment_view(id texture, NSUInteger level, NSUInteger slice)
 {
-	if (texture == nil || level == 0)
+	if (texture == nil)
 		return texture;
 	NSUInteger mips = [texture mipmapLevelCount];
 	if (mips > 0 && level >= mips)
 		level = mips - 1;
-	if (level == 0)
+	NSUInteger type = [texture textureType];
+	/* rw_one_sample() leaves the object reporting the multisample shape it was asked for
+	 * while the texture underneath is a one-sample 2D (or 2DArray), so both the type this
+	 * attachment already is and the shape it must collapse to follow the downgraded
+	 * reality and not the descriptor: the pass draws one sample either way, and a
+	 * one-sample 2D at level 0 slice 0 needs no view at all. */
+	BOOL downgraded = rw_one_sample() && [texture sampleCount] > 1;
+	NSUInteger effective = downgraded
+		? (type == MTLTextureType2DMultisampleArray ? MTLTextureType2DArray : MTLTextureType2D)
+		: type;
+	BOOL multisample = [texture sampleCount] > 1 && !downgraded;
+	NSUInteger want = multisample ? MTLTextureType2DMultisample : MTLTextureType2D;
+	if (level == 0 && slice == 0 && effective == want)
 		return texture;
 	id view = [texture newTextureViewWithPixelFormat:[texture pixelFormat]
-					    textureType:[texture textureType]
+					    textureType:want
 						 levels:NSMakeRange(level, 1)
-						 slices:NSMakeRange(0, MAX([texture arrayLength], 1))];
+						 slices:NSMakeRange(slice, 1)];
 	return view != nil ? [view autorelease] : texture;
 }

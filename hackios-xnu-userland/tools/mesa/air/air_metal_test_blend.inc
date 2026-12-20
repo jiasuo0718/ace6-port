@@ -230,12 +230,20 @@ enum {
    BF_ZERO = 0, BF_ONE = 1, BF_SRC_COLOR = 2, BF_INV_SRC_COLOR = 3,
    BF_SRC_ALPHA = 4, BF_INV_SRC_ALPHA = 5, BF_DST_COLOR = 6, BF_INV_DST_COLOR = 7,
    BF_DST_ALPHA = 8, BF_INV_DST_ALPHA = 9, BF_SRC_ALPHA_SAT = 10,
-   BF_BLEND_COLOR = 11, BF_SRC1_COLOR = 15, BF_PAST_END = 19,
+   BF_BLEND_COLOR = 11, BF_INV_BLEND_COLOR = 12, BF_BLEND_ALPHA = 13,
+   BF_INV_BLEND_ALPHA = 14, BF_SRC1_COLOR = 15, BF_INV_SRC1_COLOR = 16,
+   BF_SRC1_ALPHA = 17, BF_INV_SRC1_ALPHA = 18, BF_PAST_END = 19,
    BO_ADD = 0, BO_SUB = 1, BO_RSUB = 2, BO_MIN = 3, BO_MAX = 4, BO_PAST_END = 5,
    CWM_NONE = 0x0, CWM_A = 0x1, CWM_B = 0x2, CWM_G = 0x4, CWM_R = 0x8,
    CWM_GB = 0x6, CWM_RA = 0x9, CWM_GBA = 0x7, CWM_RGB = 0xe, CWM_ALL = 0xf,
    MTL_BGRA8_UNORM = 80,
 };
+
+/* Dyadic values shared by the model and the draw. probe_second is what the hand-written
+ * dual-source fragment writes at [[color(0), index(1)]].
+ */
+static const float probe_constant[4] = { 0.875f, 0.625f, 0.375f, 0.125f };
+static const float probe_second[4] = { 0.625f, 0.875f, 0.25f, 0.75f };
 
 static float
 blend_min(float a, float b)
@@ -275,6 +283,14 @@ metal_factor(unsigned f, unsigned channel, const float src[4], const float dst[4
    case BF_INV_DST_ALPHA: return 1.0f - dst[3];
    case BF_SRC_ALPHA_SAT:
       return channel < 3 ? blend_min(src[3], 1.0f - dst[3]) : 1.0f;
+   case BF_BLEND_COLOR:        return probe_constant[channel];
+   case BF_INV_BLEND_COLOR:    return 1.0f - probe_constant[channel];
+   case BF_BLEND_ALPHA:        return probe_constant[3];
+   case BF_INV_BLEND_ALPHA:    return 1.0f - probe_constant[3];
+   case BF_SRC1_COLOR:         return probe_second[channel];
+   case BF_INV_SRC1_COLOR:     return 1.0f - probe_second[channel];
+   case BF_SRC1_ALPHA:         return probe_second[3];
+   case BF_INV_SRC1_ALPHA:     return 1.0f - probe_second[3];
    default:
       *modelled = false;
       return 0.0f;
@@ -288,9 +304,8 @@ metal_factor(unsigned f, unsigned channel, const float src[4], const float dst[4
  * numbers with 0x10 set, so ZERO is 0x11), and a Metal number landing in this table is
  * the mistake this library's table exists to prevent.
  *
- * The two constant-colour factors answer 0 and their inverses 1, because that is what a
- * Gallium context holds before anyone calls set_blend_color -- which nothing here does,
- * and which is why the library refuses Metal's BlendColor factors outright.
+ * The draw always supplies probe_constant as the blend colour, so a cast that happened to
+ * land on Gallium's constant-colour factors would read that same colour here.
  */
 static float
 gallium_factor(unsigned pf, unsigned channel, const float src[4], const float dst[4],
@@ -305,20 +320,22 @@ gallium_factor(unsigned pf, unsigned channel, const float src[4], const float ds
    case 4:    return dst[3];                                       /* DST_ALPHA */
    case 5:    return dc;                                           /* DST_COLOR */
    case 6:    return channel < 3 ? blend_min(src[3], 1.0f - dst[3]) : 1.0f;
-   case 7:    return 0.0f;                                         /* CONST_COLOR */
-   case 8:    return 0.0f;                                         /* CONST_ALPHA */
+   case 7:    return probe_constant[channel];                      /* CONST_COLOR */
+   case 8:    return probe_constant[3];                            /* CONST_ALPHA */
+   case 9:    return probe_second[channel];                        /* SRC1_COLOR */
+   case 10:   return probe_second[3];                              /* SRC1_ALPHA */
    case 0x11: return 0.0f;                                         /* ZERO */
    case 0x12: return 1.0f - sc;                                    /* INV_SRC_COLOR */
    case 0x13: return 1.0f - src[3];                                /* INV_SRC_ALPHA */
    case 0x14: return 1.0f - dst[3];                                /* INV_DST_ALPHA */
    case 0x15: return 1.0f - dc;                                    /* INV_DST_COLOR */
-   case 0x17: return 1.0f;                                         /* INV_CONST_COLOR */
-   case 0x18: return 1.0f;                                         /* INV_CONST_ALPHA */
+   case 0x17: return 1.0f - probe_constant[channel];               /* INV_CONST_COLOR */
+   case 0x18: return 1.0f - probe_constant[3];                     /* INV_CONST_ALPHA */
+   case 0x19: return 1.0f - probe_second[channel];                 /* INV_SRC1_COLOR */
+   case 0x1a: return 1.0f - probe_second[3];                       /* INV_SRC1_ALPHA */
    default:
-      /* 0 and 0x0b..0x10 and 0x16 are no enumerator at all, and 9, 10, 0x19, 0x1a are
-       * dual-source factors reading a second output that does not exist here. Both are
-       * "this program cannot say what would have come out", which is a stronger thing to
-       * report than a number.
+      /* 0, 0x0b..0x10 and 0x16 are no enumerator at all: this program cannot say what
+       * would have come out, which is a stronger thing to report than a number.
        */
       *modelled = false;
       return 0.0f;
@@ -487,8 +504,21 @@ struct blend_case {
      .destination_rgb_blend_factor = (dr), .source_alpha_blend_factor = (sa),           \
      .destination_alpha_blend_factor = (da), .write_mask = (mask) }
 
+static bool
+blend_state_uses_source1(const struct rwa_color_blend *b)
+{
+   return (b->source_rgb_blend_factor >= BF_SRC1_COLOR &&
+           b->source_rgb_blend_factor <= BF_INV_SRC1_ALPHA) ||
+          (b->destination_rgb_blend_factor >= BF_SRC1_COLOR &&
+           b->destination_rgb_blend_factor <= BF_INV_SRC1_ALPHA) ||
+          (b->source_alpha_blend_factor >= BF_SRC1_COLOR &&
+           b->source_alpha_blend_factor <= BF_INV_SRC1_ALPHA) ||
+          (b->destination_alpha_blend_factor >= BF_SRC1_COLOR &&
+           b->destination_alpha_blend_factor <= BF_INV_SRC1_ALPHA);
+}
+
 static int
-run_blend(const char *path, const char *func)
+run_blend(const char *path, const char *func, bool dual_shader)
 {
    /* The source and the destination: dyadic, asymmetrical, and the source alpha is not
     * 0.5 so that exchanging the factors changes the alpha channel too.
@@ -581,6 +611,10 @@ run_blend(const char *path, const char *func)
       { "SourceAlphaSaturated for the colour, One for the alpha", MTL_RGBA32_FLOAT, 1, 1,
         BLEND_ON(BF_SRC_ALPHA_SAT, BF_ZERO, BO_ADD, BF_ONE, BF_ZERO, BO_ADD, CWM_ALL),
         false },
+      { "BlendColor and OneMinusBlendColor against the encoder's blend colour",
+        MTL_RGBA32_FLOAT, 1, 1,
+        BLEND_ON(BF_BLEND_COLOR, BF_INV_BLEND_COLOR, BO_ADD, BF_BLEND_ALPHA,
+                 BF_INV_BLEND_ALPHA, BO_ADD, CWM_ALL), false },
 
       /* THE WRITE MASKS, and the point of this group is the two that are NOT palindromes
        * under a bit reversal. A suite built out of All and None alone would pass with the
@@ -631,13 +665,10 @@ run_blend(const char *path, const char *func)
       /* AND WHAT MUST BE REFUSED BY NAME. Every one of these would otherwise draw
        * something.
        */
-      { "MTLBlendFactorBlendColor, whose colour is encoder state", MTL_RGBA32_FLOAT, 1, 1,
-        BLEND_ON(BF_BLEND_COLOR, BF_INV_SRC_ALPHA, BO_ADD, BF_ONE, BF_INV_SRC_ALPHA,
-                 BO_ADD, CWM_ALL), true },
-      { "MTLBlendFactorSource1Color: dual-source, with no second output in the contract",
+      { "all four Source1 factors: dual-source, served only with a second output",
         MTL_RGBA32_FLOAT, 1, 1,
-        BLEND_ON(BF_SRC1_COLOR, BF_INV_SRC_ALPHA, BO_ADD, BF_ONE, BF_INV_SRC_ALPHA,
-                 BO_ADD, CWM_ALL), true },
+        BLEND_ON(BF_SRC1_COLOR, BF_INV_SRC1_COLOR, BO_ADD, BF_SRC1_ALPHA,
+                 BF_INV_SRC1_ALPHA, BO_ADD, CWM_ALL), true },
       { "a blend factor of 19, one past Metal's last", MTL_RGBA32_FLOAT, 1, 1,
         BLEND_ON(BF_PAST_END, BF_ZERO, BO_ADD, BF_ONE, BF_ZERO, BO_ADD, CWM_ALL), true },
       { "a blend operation of 5, one past Metal's last", MTL_RGBA32_FLOAT, 1, 1,
@@ -688,6 +719,9 @@ run_blend(const char *path, const char *func)
 
    for (unsigned ci = 0; ci < COUNT_OF(cases); ci++) {
       const struct blend_case *c = &cases[ci];
+      bool source1 = blend_state_uses_source1(&c->b) ||
+                     (c->blend_count >= 2 && blend_state_uses_source1(&c->b1));
+      bool must_refuse = c->must_refuse && !(dual_shader && source1);
       bool eight = c->attachment == MTL_BGRA8_UNORM;
       const float *s = eight ? src8 : src;
       float d[4];
@@ -716,7 +750,7 @@ run_blend(const char *path, const char *func)
       struct rwa_render *render =
          rwa_render_create(device, NULL, 0, NULL, bitcode, bitcode_size, func, &shape,
                            &info, why, sizeof(why));
-      if (c->must_refuse) {
+      if (must_refuse) {
          if (render) {
             printf("blend: NOT REFUSED  %s: the pipeline was made, so this would have "
                    "drawn something\n", c->what);
@@ -833,6 +867,7 @@ run_blend(const char *path, const char *func)
       if (built) {
          const struct rwa_draw draw = {
             .color = color, .color_count = c->attachments,
+            .blend_color = probe_constant,
             .clear_color = NULL,           /* MTLLoadActionLoad: keep the destination */
             .fragment = { .buffers = buf, .buffer_count = nbuf, .textures = tex,
                           .texture_count = ntex, .samplers = samp,
@@ -936,8 +971,7 @@ run_blend(const char *path, const char *func)
             same = same && want[m][ch] == want[MISTAKE_NONE][ch];
          if (!modelled[m]) {
             printf("blend:        %-72s would not have drawn a number this program can "
-                   "name (a Gallium enumerator that does not exist, or a dual-source "
-                   "read)\n", mistake_name[m]);
+                   "name (a Gallium enumerator that does not exist)\n", mistake_name[m]);
             distinguishes[m]++;
             continue;
          }
@@ -1015,161 +1049,3 @@ run_blend(const char *path, const char *func)
           "own photograph answers\n");
    return (wrong || refused_wrong || thin || !served) ? 1 : 0;
 }
-
-/* --fbfetch isolates the fragment input [[color(0)]] on the device. The attachment
- * starts at opaque RGB 234 and the shader returns dest_0 unchanged, with fixed blending
- * disabled. Every pixel in the Calendar draw's scissor must retain that value; zero RGB
- * exposes a failed fetch without involving textures, uniforms or vertex inputs.
- * Softpipe cannot supply this value, so this mode always requests the hardware screen.
- */
-static int
-run_fbfetch(const char *path, const char *func)
-{
-   enum {
-      WIDTH = 1206, HEIGHT = 2622,
-      SCISSOR_X = 632, SCISSOR_Y = 369, SCISSOR_W = 446, SCISSOR_H = 446,
-   };
-   const unsigned origin[3] = { 0, 0, 0 };
-   const unsigned extent[3] = { WIDTH, HEIGHT, 1 };
-   const unsigned read_origin[3] = { SCISSOR_X, SCISSOR_Y, 0 };
-   const unsigned read_extent[3] = { SCISSOR_W, SCISSOR_H, 1 };
-   const unsigned scissor[4] = { SCISSOR_X, SCISSOR_Y, SCISSOR_W, SCISSOR_H };
-   const size_t fill_size = (size_t)WIDTH * HEIGHT * 4;
-   const size_t read_size = (size_t)SCISSOR_W * SCISSOR_H * 4;
-   struct metallib lib = { 0 };
-   struct rwa_device *device = NULL;
-   struct rwa_render *render = NULL;
-   struct rwa_texture *color = NULL;
-   uint8_t *fill = NULL, *got = NULL;
-   char why[WHY] = "";
-   int result = 1;
-
-   if (!load_metallib(path, &lib))
-      goto out;
-   char name[256];
-   const uint8_t *bitcode = NULL;
-   size_t bitcode_size = 0;
-   if (!find_function(&lib, func, name, sizeof(name), &bitcode, &bitcode_size))
-      goto out;
-   printf("fbfetch: %s, %zu bytes of bitcode\n", name, bitcode_size);
-
-   setenv("RWA_SOFTWARE", "0", 1);
-   device = rwa_device_open(why, sizeof(why));
-   if (!device) {
-      printf("fbfetch: FAIL rwa_device_open: %s\n", why);
-      goto out;
-   }
-   printf("fbfetch: device is \"%s\"\n", rwa_device_name(device));
-   if (!strcmp(rwa_device_name(device), "softpipe")) {
-      printf("fbfetch: FAIL softpipe cannot validate a framebuffer-fetch value\n");
-      goto out;
-   }
-
-   struct rwa_render_shape shape = {
-      .color_count = 1, .sample_count = 1, .color_blend_count = 1,
-   };
-   shape.color_format[0] = MTL_BGRA8_UNORM;
-   shape.color_blend[0] = (struct rwa_color_blend){
-      .blending_enabled = 0, .rgb_blend_operation = BO_ADD,
-      .alpha_blend_operation = BO_ADD, .source_rgb_blend_factor = BF_ONE,
-      .destination_rgb_blend_factor = BF_ZERO, .source_alpha_blend_factor = BF_ONE,
-      .destination_alpha_blend_factor = BF_ZERO, .write_mask = CWM_ALL,
-   };
-   struct rwa_render_info info = { 0 };
-   render = rwa_render_create(device, NULL, 0, NULL, bitcode, bitcode_size, func, &shape,
-                              &info, why, sizeof(why));
-   if (!render) {
-      printf("fbfetch: FAIL rwa_render_create: %s\n", why);
-      goto out;
-   }
-   if (info.fragment_buffers || info.fragment_textures || info.fragment_samplers ||
-       info.blend_enabled_mask) {
-      printf("fbfetch: FAIL unexpected pipeline state: %u buffers, %u textures, "
-             "%u samplers, blend mask 0x%x\n", info.fragment_buffers,
-             info.fragment_textures, info.fragment_samplers, info.blend_enabled_mask);
-      goto out;
-   }
-
-   const struct rwa_texture_shape texture_shape = {
-      .pixel_format = MTL_BGRA8_UNORM, .type = MTL_TEXTURE_TYPE_2D,
-      .width = WIDTH, .height = HEIGHT, .depth = 1, .array_length = 1, .mip_levels = 1,
-      .sample_count = 1, .usage = MTL_USAGE_SHADER_READ | MTL_USAGE_RENDER_TARGET,
-   };
-   color = rwa_texture_create(device, &texture_shape, why, sizeof(why));
-   if (!color) {
-      printf("fbfetch: FAIL rwa_texture_create: %s\n", why);
-      goto out;
-   }
-   fill = malloc(fill_size);
-   got = malloc(read_size);
-   if (!fill || !got) {
-      printf("fbfetch: FAIL allocating %zu fill bytes and %zu readback bytes\n",
-             fill_size, read_size);
-      goto out;
-   }
-   for (size_t i = 0; i < fill_size; i += 4) {
-      fill[i] = fill[i + 1] = fill[i + 2] = 234;
-      fill[i + 3] = 255;
-   }
-   if (rwa_texture_write(color, 0, 0, origin, extent, fill, 0, why, sizeof(why)) != 0) {
-      printf("fbfetch: FAIL prefill: %s\n", why);
-      goto out;
-   }
-
-   const struct rwa_draw draw = {
-      .color = &color, .color_count = 1,
-      .clear_color = NULL,              /* MTLLoadActionLoad */
-      .primitive = 4,                   /* MTLPrimitiveTypeTriangleStrip */
-      .vertex_start = 0, .vertex_count = 4,
-      .scissor = scissor,
-   };
-   if (rwa_render_draw(render, &draw, why, sizeof(why)) != 0) {
-      printf("fbfetch: FAIL rwa_render_draw: %s\n", why);
-      goto out;
-   }
-   memset(got, 0, read_size);
-   if (rwa_texture_read(color, 0, 0, read_origin, read_extent, got, 0, why,
-                        sizeof(why)) != 0) {
-      printf("fbfetch: FAIL readback: %s\n", why);
-      goto out;
-   }
-
-   unsigned wrong = 0, zero_rgb = 0;
-   for (unsigned y = 0; y < SCISSOR_H; y++) {
-      for (unsigned x = 0; x < SCISSOR_W; x++) {
-         const uint8_t *pixel = got + ((size_t)y * SCISSOR_W + x) * 4;
-         if (pixel[0] == 234 && pixel[1] == 234 && pixel[2] == 234 && pixel[3] == 255)
-            continue;
-         wrong++;
-         zero_rgb += !pixel[0] && !pixel[1] && !pixel[2];
-         if (wrong == 1)
-            printf("fbfetch: first mismatch at %u,%u: BGRA %u,%u,%u,%u, "
-                   "want 234,234,234,255\n", SCISSOR_X + x, SCISSOR_Y + y,
-                   pixel[0], pixel[1], pixel[2], pixel[3]);
-      }
-   }
-   printf("fbfetch: %u,%u %ux%u, %u/%u pixels differ, %u zero RGB\n",
-          SCISSOR_X, SCISSOR_Y, SCISSOR_W, SCISSOR_H, wrong, SCISSOR_W * SCISSOR_H,
-          zero_rgb);
-   if (wrong) {
-      printf("fbfetch: FAIL expected every scissor pixel to remain BGRA "
-             "234,234,234,255\n");
-      goto out;
-   }
-   printf("fbfetch: PASS all %u scissor pixels retained BGRA 234,234,234,255\n",
-          SCISSOR_W * SCISSOR_H);
-   result = 0;
-
-out:
-   free(got);
-   free(fill);
-   if (color)
-      rwa_texture_destroy(color);
-   if (render)
-      rwa_render_destroy(render);
-   if (device)
-      rwa_device_close(device);
-   free(lib.bytes);
-   return result;
-}
-

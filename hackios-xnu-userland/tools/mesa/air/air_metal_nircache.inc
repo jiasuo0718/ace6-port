@@ -30,7 +30,12 @@
 
 #define NIRC_DEFAULT_DIR   "/private/var/db/annibale-nircache"
 #define NIRC_MAGIC         0x4352494eu /* "NIRC" */
-#define NIRC_VERSION       2u
+/* 3: varying slots came from the semantic index in the name, which collided COLOR0
+ * with TEXCOORD0. 4: declaration-order slots again, now correct because the pipeline
+ * link rewrites the fragment inputs by varying name (air_metal_render_create.inc);
+ * and the fragment input's name is the fragment_input semantic string rather than
+ * the argument spelling. Entries of either earlier kind mislink the two sides. */
+#define NIRC_VERSION       4u
 #define NIRC_MAX_FILE_SIZE (64u << 20)
 #define NIRC_MAX_ARRAY_LEN 65536u
 #define NIRC_MAX_REFL_DEPTH 64u

@@ -7,9 +7,9 @@
  */
 static void *
 make_stage_cso(struct rwa_device *device, nir_shader *nir, const struct air_shader_info *info,
-               const struct rwa_yuv_key *yuv, char *why, size_t why_size)
+               const struct rwa_yuv_key *yuv, bool point_yflip, char *why, size_t why_size)
 {
-   nir_shader *clone = prepare_stage_nir(device, nir, info, yuv, why, why_size);
+   nir_shader *clone = prepare_stage_nir(device, nir, info, yuv, point_yflip, false, why, why_size);
    return clone ? create_stage_cso(device, clone, nir->info.stage, why, why_size) : NULL;
 }
 
@@ -212,14 +212,16 @@ vertex_reads_attributes(nir_shader *vs)
  * is that a new field goes on the END, and a field inserted in the middle keeps the size
  * while moving everything after it -- which is the failure that leaves no trace. The
  * blend state took rwa_render_shape from 792 bytes to 1052 (260 bytes at offset 792,
- * nothing above it moved) and rwa_render_info from 108 to 116 (8 bytes at offset 108).
+ * nothing above it moved), the GL compatibility fields take it to 1096 (44 bytes at
+ * offset 1052), and rwa_render_info went from 108 to 116 (8 bytes at offset 108).
  */
 static_assert(sizeof(struct rwa_color_blend) == 32 &&
-                 sizeof(struct rwa_render_shape) == 1052 &&
+                 sizeof(struct rwa_render_shape) == 1096 &&
                  offsetof(struct rwa_render_shape, vertex_attribute) == 48 &&
                  offsetof(struct rwa_render_shape, vertex_layout) == 420 &&
                  offsetof(struct rwa_render_shape, color_blend) == 792 &&
-                 offsetof(struct rwa_render_shape, color_blend_count) == 1048,
+                 offsetof(struct rwa_render_shape, color_blend_count) == 1048 &&
+                 offsetof(struct rwa_render_shape, opengl_mode_enabled) == 1052,
               "struct rwa_render_shape is not the shape annibalemetal.m asserts: a field "
               "was added in the middle, or only one of the two copies was rebuilt");
 static_assert(sizeof(struct rwa_render_info) == 116 &&
@@ -227,272 +229,22 @@ static_assert(sizeof(struct rwa_render_info) == 116 &&
                  offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
               "struct rwa_render_info is not the shape annibalemetal.m asserts, and this "
               "one the LIBRARY writes into: a driver with a shorter one is overrun");
+static_assert(sizeof(struct rwa_draw) == 376 &&
+                 offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
+                 offsetof(struct rwa_draw, pass_opengl_mode_enabled) == 328 &&
+                 offsetof(struct rwa_draw, point_coord_yflip_enabled) == 332 &&
+                 offsetof(struct rwa_draw, alpha_test_reference) == 336 &&
+                 offsetof(struct rwa_draw, stencil) == 344 &&
+                 offsetof(struct rwa_draw, cull_mode) == 352 &&
+                 offsetof(struct rwa_draw, front_facing_winding) == 356 &&
+                 offsetof(struct rwa_draw, triangle_fill_mode) == 360 &&
+                 offsetof(struct rwa_draw, depth_bias) == 364 &&
+                 offsetof(struct rwa_draw, depth_bias_slope_scale) == 368 &&
+                 offsetof(struct rwa_draw, depth_bias_clamp) == 372,
+              "struct rwa_draw is not the shape annibalemetal.m asserts: pass state was "
+              "inserted in the middle, or only one of the two copies was rebuilt");
 
-/* MTLBlendFactor, spelled out so a refusal names what the caller passed rather than
- * printing a number at them. */
-static const char *
-blend_factor_name(unsigned f)
-{
-   static const char *const names[] = {
-      "MTLBlendFactorZero", "MTLBlendFactorOne",
-      "MTLBlendFactorSourceColor", "MTLBlendFactorOneMinusSourceColor",
-      "MTLBlendFactorSourceAlpha", "MTLBlendFactorOneMinusSourceAlpha",
-      "MTLBlendFactorDestinationColor", "MTLBlendFactorOneMinusDestinationColor",
-      "MTLBlendFactorDestinationAlpha", "MTLBlendFactorOneMinusDestinationAlpha",
-      "MTLBlendFactorSourceAlphaSaturated",
-      "MTLBlendFactorBlendColor", "MTLBlendFactorOneMinusBlendColor",
-      "MTLBlendFactorBlendAlpha", "MTLBlendFactorOneMinusBlendAlpha",
-      "MTLBlendFactorSource1Color", "MTLBlendFactorOneMinusSource1Color",
-      "MTLBlendFactorSource1Alpha", "MTLBlendFactorOneMinusSource1Alpha",
-   };
-   return f < ARRAY_SIZE(names) ? names[f] : NULL;
-}
-
-static const char *
-blend_operation_name(unsigned op)
-{
-   static const char *const names[] = {
-      "MTLBlendOperationAdd", "MTLBlendOperationSubtract",
-      "MTLBlendOperationReverseSubtract", "MTLBlendOperationMin",
-      "MTLBlendOperationMax",
-   };
-   return op < ARRAY_SIZE(names) ? names[op] : NULL;
-}
-
-/* The factors this library cannot serve, and WHY each one -- the reason differs, and
- * "unsupported" would hide which of the two it is. Returns NULL for a factor that is
- * served. */
-static const char *
-blend_factor_refusal(unsigned f)
-{
-   (void)f;
-   /* Blend colour factors (11..14) and dual-source factors (15..18) are served:
-    * freedreno supports dual-source blending on target 0 and constant color blending. */
-   return NULL;
-}
-
-/*
- * MTLBlendFactor as pipe_blendfactor. The table above says what a cast would have done
- * with each row.
- */
-static bool
-blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const char *what,
-                        char *why, size_t why_size)
-{
-   static const unsigned factor[] = {
-      PIPE_BLENDFACTOR_ZERO,               /* MTLBlendFactorZero                     0 */
-      PIPE_BLENDFACTOR_ONE,                /* ...One                                 1 */
-      PIPE_BLENDFACTOR_SRC_COLOR,          /* ...SourceColor                         2 */
-      PIPE_BLENDFACTOR_INV_SRC_COLOR,      /* ...OneMinusSourceColor                 3 */
-      PIPE_BLENDFACTOR_SRC_ALPHA,          /* ...SourceAlpha                         4 */
-      PIPE_BLENDFACTOR_INV_SRC_ALPHA,      /* ...OneMinusSourceAlpha                 5 */
-      PIPE_BLENDFACTOR_DST_COLOR,          /* ...DestinationColor                    6 */
-      PIPE_BLENDFACTOR_INV_DST_COLOR,      /* ...OneMinusDestinationColor            7 */
-      PIPE_BLENDFACTOR_DST_ALPHA,          /* ...DestinationAlpha                    8 */
-      PIPE_BLENDFACTOR_INV_DST_ALPHA,      /* ...OneMinusDestinationAlpha            9 */
-      PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE, /* ...SourceAlphaSaturated               10 */
-      PIPE_BLENDFACTOR_CONST_COLOR,        /* ...BlendColor            11  REFUSED, above */
-      PIPE_BLENDFACTOR_INV_CONST_COLOR,    /* ...OneMinusBlendColor    12  REFUSED */
-      PIPE_BLENDFACTOR_CONST_ALPHA,        /* ...BlendAlpha            13  REFUSED */
-      PIPE_BLENDFACTOR_INV_CONST_ALPHA,    /* ...OneMinusBlendAlpha    14  REFUSED */
-      PIPE_BLENDFACTOR_SRC1_COLOR,         /* ...Source1Color          15  REFUSED */
-      PIPE_BLENDFACTOR_INV_SRC1_COLOR,     /* ...OneMinusSource1Color  16  REFUSED */
-      PIPE_BLENDFACTOR_SRC1_ALPHA,         /* ...Source1Alpha          17  REFUSED */
-      PIPE_BLENDFACTOR_INV_SRC1_ALPHA,     /* ...OneMinusSource1Alpha  18  REFUSED */
-   };
-   if (f >= ARRAY_SIZE(factor)) {
-      say(why, why_size, "%s is %u, which is not one of MTLBlendFactor's nineteen values",
-          what, f);
-      return false;
-   }
-   const char *no = blend_factor_refusal(f);
-   if (no) {
-      say(why, why_size, "%s is %s, %s", what, blend_factor_name(f), no);
-      return false;
-   }
-   /*
-    * MTLBlendFactorSourceAlphaSaturated AS AN ALPHA FACTOR, and this is a narrow refusal
-    * over a narrow disagreement: for the three colour channels the factor is
-    * min(As, 1 - Ad) in Metal and in GL alike, and for the ALPHA channel GL defines it
-    * as 1. Both back ends implement GL's: softpipe's alpha cases are "multiply alpha by
-    * 1.0" and "NO-OP, leave blend_dest as-is" where its RGB cases compute the minimum
-    * (sp_quad_blend.c), and freedreno's own a2xx driver says it in a comment --
-    * "hardware doesn't support SRC_ALPHA_SATURATE for alpha, but it is equivalent to
-    * ONE" (fd2_blend.c), which is the GL reading stated as a property of Adreno
-    * hardware; a6xx passes the factor straight through with no fix-up at all
-    * (fd_blend_factor in freedreno_util.c, no special case in fd6_blend.cc).
-    *
-    * Apple's own enumeration carries no such exception and Metal writes one equation for
-    * all four channels. So the colour half is served -- the two readings agree on it --
-    * and the alpha half is refused by the field's name, because serving it would hand a
-    * Metal application GL's answer for a number the NEXT composite reads.
-    */
-   if (alpha_channel && f == 10 /* MTLBlendFactorSourceAlphaSaturated */) {
-      say(why, why_size, "%s is MTLBlendFactorSourceAlphaSaturated, and the two "
-                         "specifications disagree about what that means for the ALPHA "
-                         "channel: GL (and softpipe, sp_quad_blend.c) define the alpha "
-                         "factor as 1 where Metal's own equation gives min(As, 1 - Ad) "
-                         "for all four channels. It is served for the RGB factors, where "
-                         "they agree. Nothing on this device says which the Adreno's "
-                         "blender does", what);
-      return false;
-   }
-   *out = factor[f];
-   return true;
-}
-
-/*
- * MTLBlendOperation as pipe_blend_func. The identity, written out rather than cast.
- */
-static bool
-blend_operation_from_metal(unsigned op, unsigned *out, const char *what, char *why,
-                           size_t why_size)
-{
-   static const unsigned func[] = {
-      PIPE_BLEND_ADD,              /* MTLBlendOperationAdd             0 */
-      PIPE_BLEND_SUBTRACT,         /* ...Subtract                      1 */
-      PIPE_BLEND_REVERSE_SUBTRACT, /* ...ReverseSubtract               2 */
-      PIPE_BLEND_MIN,              /* ...Min                           3 */
-      PIPE_BLEND_MAX,              /* ...Max                           4 */
-   };
-   if (op >= ARRAY_SIZE(func)) {
-      say(why, why_size, "%s is %u, which is not one of MTLBlendOperation's five values",
-          what, op);
-      return false;
-   }
-   *out = func[op];
-   return true;
-}
-
-/*
- * MTLColorWriteMask as Gallium's colormask: FOUR BITS IN THE OTHER ORDER.
- *
- * Written as a table over all sixteen masks and not as four shifts, so that what it does
- * can be read rather than worked out -- and so that the four palindromes (0x0, 0x6, 0x9,
- * 0xf), which are the masks a cast gets right and therefore the masks a careless test
- * would be built out of, are visible as the exceptions they are.
- */
-static bool
-color_write_mask_from_metal(unsigned m, unsigned *out, const char *what, char *why,
-                            size_t why_size)
-{
-   static const unsigned mask[16] = {
-      /* Metal 0x0 None        */ 0,
-      /* Metal 0x1 A           */ PIPE_MASK_A,
-      /* Metal 0x2 B           */ PIPE_MASK_B,
-      /* Metal 0x3 B|A         */ PIPE_MASK_B | PIPE_MASK_A,
-      /* Metal 0x4 G           */ PIPE_MASK_G,
-      /* Metal 0x5 G|A         */ PIPE_MASK_G | PIPE_MASK_A,
-      /* Metal 0x6 G|B         */ PIPE_MASK_G | PIPE_MASK_B,
-      /* Metal 0x7 G|B|A       */ PIPE_MASK_G | PIPE_MASK_B | PIPE_MASK_A,
-      /* Metal 0x8 R           */ PIPE_MASK_R,
-      /* Metal 0x9 R|A         */ PIPE_MASK_R | PIPE_MASK_A,
-      /* Metal 0xa R|B         */ PIPE_MASK_R | PIPE_MASK_B,
-      /* Metal 0xb R|B|A       */ PIPE_MASK_R | PIPE_MASK_B | PIPE_MASK_A,
-      /* Metal 0xc R|G         */ PIPE_MASK_R | PIPE_MASK_G,
-      /* Metal 0xd R|G|A       */ PIPE_MASK_R | PIPE_MASK_G | PIPE_MASK_A,
-      /* Metal 0xe R|G|B       */ PIPE_MASK_R | PIPE_MASK_G | PIPE_MASK_B,
-      /* Metal 0xf All         */ PIPE_MASK_RGBA,
-   };
-   if (m > 0xf) {
-      say(why, why_size, "%s is 0x%x, and MTLColorWriteMask is four bits "
-                         "(MTLColorWriteMaskAll is 0xf)", what, m);
-      return false;
-   }
-   *out = mask[m];
-   return true;
-}
-
-/*
- * The three tables' own shape, asserted at run time rather than trusted.
- *
- * Every claim here is about THIS file and is decidable here, which is what makes it
- * worth the cycles: the factor table has one row per Metal value, each one-minus row is
- * its plain row with Gallium's invert bit set, the operation table is the identity, and
- * the mask table is the bit-reversal of its index. A row deleted, duplicated or
- * transposed by hand breaks one of those, and the library then refuses to open a device
- * at all instead of drawing with a table nobody checked.
- *
- * It does NOT check that Apple's numbering is what the left column says. Nothing on this
- * machine can: see the comment at the top of this section for how that half is
- * corroborated.
- */
-static bool
-blend_tables_are_shaped_right(char *why, size_t why_size)
-{
-   unsigned plain, inverted, got;
-   char ignored[8];
-
-   /* nineteen factors, and the one-minus of each plain factor is the plain one with
-    * Gallium's invert bit set. Metal pairs them adjacently from One onwards: 1/0 is
-    * One/Zero (Zero IS the one-minus of One in Gallium's construction), then 2/3, 4/5,
-    * 6/7, 8/9.
-    */
-   static const unsigned pair[][2] = { { 1, 0 }, { 2, 3 }, { 4, 5 }, { 6, 7 }, { 8, 9 } };
-   for (unsigned i = 0; i < ARRAY_SIZE(pair); i++) {
-      if (!blend_factor_from_metal(pair[i][0], false, &plain, "", ignored,
-                                   sizeof(ignored)) ||
-          !blend_factor_from_metal(pair[i][1], false, &inverted, "", ignored,
-                                   sizeof(ignored)) ||
-          (plain | PIPE_BLENDFACTOR_INVERT_BIT) != inverted ||
-          util_blendfactor_is_inverted((enum pipe_blendfactor)plain) ||
-          !util_blendfactor_is_inverted((enum pipe_blendfactor)inverted)) {
-         say(why, why_size, "the blend factor table is wrong: MTLBlendFactor %u and %u "
-                            "are not a factor and its one-minus form", pair[i][0],
-             pair[i][1]);
-         return false;
-      }
-   }
-   if (blend_factor_from_metal(19, false, &plain, "", ignored, sizeof(ignored)) ||
-       !blend_factor_name(18) || blend_factor_name(19)) {
-      say(why, why_size, "the blend factor table is not nineteen values wide");
-      return false;
-   }
-   /* the five operations, the identity */
-   for (unsigned op = 0; op < 5; op++) {
-      if (!blend_operation_from_metal(op, &got, "", ignored, sizeof(ignored)) ||
-          got != op || !blend_operation_name(op)) {
-         say(why, why_size, "the blend operation table is wrong at MTLBlendOperation %u",
-             op);
-         return false;
-      }
-   }
-   if (blend_operation_from_metal(5, &got, "", ignored, sizeof(ignored)) ||
-       blend_operation_name(5)) {
-      say(why, why_size, "the blend operation table is not five values wide");
-      return false;
-   }
-   /* and the write mask: the reversal of the nibble, every one of the sixteen */
-   for (unsigned m = 0; m <= 0xf; m++) {
-      unsigned want = ((m & 0x8) ? PIPE_MASK_R : 0) | ((m & 0x4) ? PIPE_MASK_G : 0) |
-                      ((m & 0x2) ? PIPE_MASK_B : 0) | ((m & 0x1) ? PIPE_MASK_A : 0);
-      if (!color_write_mask_from_metal(m, &got, "", ignored, sizeof(ignored)) ||
-          got != want) {
-         say(why, why_size, "the colour write mask table is wrong at MTLColorWriteMask "
-                            "0x%x: it gives 0x%x where the reversal of the nibble is "
-                            "0x%x", m, got, want);
-         return false;
-      }
-   }
-   if (color_write_mask_from_metal(0x10, &got, "", ignored, sizeof(ignored))) {
-      say(why, why_size, "the colour write mask table accepts a fifth bit");
-      return false;
-   }
-   return true;
-}
-
-/* Whether two mapped attachments ask for the same thing, which is what decides whether
- * independent blending has to be turned on (and therefore whether a screen without it
- * can serve this pipeline at all). */
-static bool
-rt_blend_equal(const struct pipe_rt_blend_state *a, const struct pipe_rt_blend_state *b)
-{
-   return a->blend_enable == b->blend_enable && a->rgb_func == b->rgb_func &&
-          a->rgb_src_factor == b->rgb_src_factor &&
-          a->rgb_dst_factor == b->rgb_dst_factor && a->alpha_func == b->alpha_func &&
-          a->alpha_src_factor == b->alpha_src_factor &&
-          a->alpha_dst_factor == b->alpha_dst_factor && a->colormask == b->colormask;
-}
+#include "air_metal_blend_tables.inc"
 
 /*
  * THE WHOLE BLEND STATE, from the shape's `color_blend[]` to one pipe_blend_state.
@@ -529,48 +281,175 @@ _Static_assert(sizeof(struct rwa_stitch_node) == sizeof(struct air_stitch_node) 
                  offsetof(struct air_linked_function, output),
               "rwa_linked_function and air_linked_function differ");
 
+/* The pipeline-time varying link of docs/air.md 7.5. Metal links an interpolated input
+ * to the output of the stage before it by the NAME inside its user(...) semantic, and
+ * the two stages arrive here numbered independently in declaration order, so input
+ * number k reads output number k -- off by one wherever the fragment's set is not a
+ * prefix of the vertex's, and meaningless where the orders simply differ. ir3's own
+ * link matches fragment inputs to vertex outputs by equal slot (ir3_link_shaders), so
+ * the agreement is made here, where both sides' name tables are visible: every fragment
+ * input takes the slot of the same-named vertex output, and an input no output produces
+ * takes a slot nothing else uses, since a shared slot would hand it another varying's
+ * value where Metal says the read is undefined.
+ *
+ * The fragment nir this rewrites is private to the pipeline -- a cache hit deserializes
+ * a new copy -- and the rewrite runs before prepare_stage_nir clones it and
+ * nir_lower_io bakes the locations into intrinsics, so the cache stores the canonical
+ * translation and every pipeline links its own way.
+ */
+static void
+link_fragment_inputs_by_name(nir_shader *fs, struct air_shader_info *finfo,
+                             const struct air_shader_info *vinfo)
+{
+   if (!fs || !finfo || !vinfo || !finfo->num_varyings || !vinfo->num_varyings)
+      return;
+
+   /* final[k] is the slot offset from VARYING_SLOT_VAR0 that the fragment input
+    * numbered k in the table moves to, or -1 for "kept". */
+   int final[32];
+   for (unsigned i = 0; i < ARRAY_SIZE(final); i++)
+      final[i] = -1;
+   uint32_t used = 0;
+
+   for (unsigned j = 0; j < finfo->num_varyings; j++) {
+      struct air_varying *fv = &finfo->varyings[j];
+      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32)
+         continue;
+      unsigned vs_slot = 0;
+      bool found = false;
+      for (unsigned i = 0; i < vinfo->num_varyings; i++) {
+         const struct air_varying *vv = &vinfo->varyings[i];
+         if (!vv->name || vv->slot < VARYING_SLOT_VAR0 || vv->slot >= VARYING_SLOT_VAR0 + 32)
+            continue;
+         if (!strcmp(vv->name, fv->name)) {
+            vs_slot = vv->slot;
+            found = true;
+            break;
+         }
+      }
+      unsigned off = fv->slot - VARYING_SLOT_VAR0;
+      if (found) {
+         final[off] = vs_slot - VARYING_SLOT_VAR0;
+         used |= 1u << (vs_slot - VARYING_SLOT_VAR0);
+      }
+   }
+
+   /* Inputs no output produces: a free slot each, lowest first, so that none of them
+    * reads another varying's value. Past 32 there is none to give, and the input keeps
+    * a slot it may share -- it read undefined memory either way.
+    */
+   for (unsigned j = 0; j < finfo->num_varyings; j++) {
+      struct air_varying *fv = &finfo->varyings[j];
+      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32)
+         continue;
+      unsigned off = fv->slot - VARYING_SLOT_VAR0;
+      if (final[off] >= 0)
+         continue;
+      for (unsigned k = 0; k < 32; k++) {
+         if (!(used & (1u << k))) {
+            final[off] = k;
+            used |= 1u << k;
+            break;
+         }
+      }
+   }
+
+   bool any = false;
+   for (unsigned j = 0; j < finfo->num_varyings; j++) {
+      struct air_varying *fv = &finfo->varyings[j];
+      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32)
+         continue;
+      unsigned off = fv->slot - VARYING_SLOT_VAR0;
+      if (final[off] >= 0 && final[off] != (int)off) {
+         fv->slot = VARYING_SLOT_VAR0 + final[off];
+         any = true;
+      }
+   }
+   if (!any)
+      return;
+
+   nir_foreach_shader_in_variable(var, fs) {
+      if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location < VARYING_SLOT_VAR0 + 32) {
+         unsigned off = var->data.location - VARYING_SLOT_VAR0;
+         if (final[off] >= 0)
+            var->data.location = VARYING_SLOT_VAR0 + final[off];
+      }
+   }
+   /* inputs_read carries the same locations for the passes that ask it instead of the
+    * variables; rebuild the varying bits from the variables as they now stand. */
+   for (unsigned k = 0; k < 32; k++)
+      fs->info.inputs_read &= ~BITFIELD64_BIT(VARYING_SLOT_VAR0 + k);
+   nir_foreach_shader_in_variable(var, fs) {
+      if (var->data.location < 64)
+         fs->info.inputs_read |= BITFIELD64_BIT(var->data.location);
+   }
+}
+
 static bool
 render_create_gallium_states(struct rwa_device *device, struct rwa_render *render,
                              nir_shader *fs_prep, nir_shader *vs_prep,
+                             nir_shader *vs_window_prep,
                              const void *vertex_bitcode, size_t vertex_size,
                              const char *vertex_entry, unsigned fetched,
                              const struct pipe_blend_state *blend,
-                             unsigned zs_format, unsigned samples,
-                             char *why, size_t why_size)
+                             unsigned samples, char *why, size_t why_size)
 {
    render->fs_cso = create_stage_cso(device, fs_prep, MESA_SHADER_FRAGMENT, why, why_size);
    if (!render->fs_cso) {
       ralloc_free(vs_prep);
+      ralloc_free(vs_window_prep);
       return false;
    }
    if (!render->vs_cso) {
       render->vs_cso = create_stage_cso(device, vs_prep, MESA_SHADER_VERTEX, why, why_size);
-      if (!render->vs_cso)
+      if (!render->vs_cso) {
+         ralloc_free(vs_window_prep);
+         return false;
+      }
+      render->vs_window_cso = create_stage_cso(device, vs_window_prep, MESA_SHADER_VERTEX,
+                                               why, why_size);
+      if (!render->vs_window_cso)
          return false;
       if (!render->generated_vertex && vertex_bitcode) {
          render->cached_vcso_entry = rwa_vertex_cso_insert(device, vertex_bitcode, vertex_size,
                                                            vertex_entry, render->vs_cso,
+                                                           render->vs_window_cso,
                                                            &render->vinfo, render->vert_slots,
                                                            render->vert_compare_sampler, fetched);
       }
    }
 
    render->blend = device->pipe->create_blend_state(device->pipe, blend);
-   render->dsa = device->pipe->create_depth_stencil_alpha_state(device->pipe,
-      &(struct pipe_depth_stencil_alpha_state){ 0 });
-   render->rast = device->pipe->create_rasterizer_state(device->pipe,
-      &(struct pipe_rasterizer_state){
-         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
-         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
-         .clip_plane_enable = BITFIELD_MASK(render->vinfo.clip_distances),
-         .multisample = samples > 1, .line_width = 1.0f });
-   render->rast_scissor = device->pipe->create_rasterizer_state(device->pipe,
-      &(struct pipe_rasterizer_state){
-         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
-         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
-         .clip_plane_enable = BITFIELD_MASK(render->vinfo.clip_distances),
-         .multisample = samples > 1, .line_width = 1.0f, .scissor = 1 });
-   if (!render->blend || !render->dsa || !render->rast || !render->rast_scissor) {
+
+   struct pipe_depth_stencil_alpha_state alpha_state = { 0 };
+   if (render->shape.alpha_test_enabled) {
+      unsigned alpha_func;
+      if (!compare_function_from_metal(render->shape.alpha_test_function, &alpha_func,
+                                       "alphaTestFunction", why, why_size))
+         return false;
+      alpha_state.alpha_enabled = 1;
+      alpha_state.alpha_func = alpha_func;
+      render->alpha_func = alpha_func;
+      /* Metal's reference value is encoder state. Its initial value is zero, which is
+       * what this static state carries; a nonzero one is merged per draw.
+       */
+      alpha_state.alpha_ref_value = 0.0f;
+   }
+   render->dsa_state = alpha_state;
+   render->dsa = device->pipe->create_depth_stencil_alpha_state(device->pipe, &alpha_state);
+
+   /* The clip-distance mask means different things in the two API modes. A native Metal
+    * shader's [[clip_distance]] outputs are all active, which is the old behaviour this
+    * library measured; GLD writes the enable mask of the GL state and expects planes
+    * outside it to stay disabled even when the translated shader exports the distances.
+    * Rasterizer CSOs are built lazily in rast_state_for_draw() because cull mode, winding,
+    * fill mode, depth bias, scissor, provoking vertex and GL clip volume are encoder state.
+    */
+   render->rast_clip_planes = render->shape.opengl_mode_enabled
+      ? render->shape.clip_distance_enable_mask
+      : BITFIELD_MASK(render->vinfo.clip_distances);
+   render->rast_multisample = samples > 1;
+   if (!render->blend || !render->dsa) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
       return false;
    }
@@ -652,21 +531,32 @@ rwa_render_create_linked(struct rwa_device *device,
     */
    unsigned samples = shape->sample_count ? shape->sample_count : 1;
    /*
-    * The depth/stencil attachment's format. Metal's pipeline descriptor has two
-    * properties and one texture behind them (air_metal.h), so the two have to name the
-    * same format: equal, or one of them zero. Two different formats is a request for a
-    * separate depth surface and stencil surface, which neither Metal's own render pass
-    * descriptor nor a Gallium framebuffer can hold, and honouring one of the two would
-    * silently drop the other.
+    * The depth/stencil attachments' formats. Metal's pipeline descriptor has two
+    * properties and they may name DIFFERENT formats: a pass whose depth attachment is a
+    * Depth32Float texture and whose stencil attachment is a Stencil8 one is ordinary
+    * Metal (the two descriptors hold one texture each, and nothing in MTL requires them
+    * to be the same one). Two different formats are accepted here and reconciled at the
+    * draw: this GPU keeps stencil nowhere but beside a depth channel, so the depth
+    * texture is the pass's one zsbuf -- its storage is the combined format for exactly
+    * this reason (texture_make) -- and the stencil aspect of the pass operates on that
+    * memory's stencil channel. What each format must be is checked below, aspect by
+    * aspect.
     */
    unsigned zs_format = shape->depth_format ? shape->depth_format : shape->stencil_format;
    if (shape->depth_format && shape->stencil_format &&
        shape->depth_format != shape->stencil_format) {
-      say(why, why_size, "a depth attachment of pixel format %u and a stencil attachment "
-                         "of %u: one texture carries both aspects, so this library renders "
-                         "into one attachment and cannot be given two",
-          shape->depth_format, shape->stencil_format);
-      return NULL;
+      const struct rwa_pixel_format *zfmt = pixel_format(shape->depth_format);
+      const struct rwa_pixel_format *sfmt = pixel_format(shape->stencil_format);
+      if (!zfmt || !format_has_depth(zfmt->pipe)) {
+         say(why, why_size, "the depth attachment: pixel format %u is not a depth format",
+             shape->depth_format);
+         return NULL;
+      }
+      if (!sfmt || !format_has_stencil(sfmt->pipe)) {
+         say(why, why_size, "the stencil attachment: pixel format %u is not a stencil "
+                            "format", shape->stencil_format);
+         return NULL;
+      }
    }
    if (zs_format) {
       const struct rwa_pixel_format *fmt = pixel_format(zs_format);
@@ -682,16 +572,14 @@ rwa_render_create_linked(struct rwa_device *device,
       }
       /* Which aspect the format actually has, against which the pipeline asked for.
        * Metal lets an application set stencilAttachmentPixelFormat to a depth-only
-       * format and get no stencil; here that is said rather than discovered at the
-       * draw, because a stencil test against a buffer with no stencil aspect passes
-       * every fragment and looks like a stencil test that works.
+       * format and get no stencil -- Unity's depth-only pipelines carry exactly that
+       * pair, stencilAttachmentPixelFormat = depthAttachmentPixelFormat, and the
+       * pipeline is created on Apple's validator because the stencil half of it is
+       * simply absent. That is accepted here and normalised to stencil format 0 where
+       * the shape is copied below: the test against a buffer with no stencil aspect
+       * would pass every fragment, which reads like a stencil test that works. The
+       * other direction has no such evidence and stays a refusal.
        */
-      if (shape->stencil_format && !format_has_stencil(fmt->pipe)) {
-         say(why, why_size, "%s as the stencil attachment: that format has a depth aspect "
-                            "and no stencil one, so there would be nothing to test",
-             fmt->name);
-         return NULL;
-      }
       if (shape->depth_format && !format_has_depth(fmt->pipe)) {
          say(why, why_size, "%s as the depth attachment: that format has a stencil aspect "
                             "and no depth one, so there would be nothing to test",
@@ -776,6 +664,13 @@ rwa_render_create_linked(struct rwa_device *device,
    render->device = device;
    render->mem_ctx = ralloc_context(NULL);
    render->shape = *shape;
+   /* The normalisation the validation above speaks of: a stencil attachment format
+    * with no stencil aspect is no stencil. */
+   if (render->shape.stencil_format) {
+      const struct rwa_pixel_format *sfmt = pixel_format(render->shape.stencil_format);
+      if (!sfmt || !format_has_stencil(sfmt->pipe))
+         render->shape.stencil_format = 0;
+   }
 
    struct rwa_render_info out = { 0 };
 
@@ -828,6 +723,7 @@ rwa_render_create_linked(struct rwa_device *device,
          goto fail;
       }
    }
+   render->uses_point_coord = fragment_reads_point_coord(fs);
    slot_shapes(fs, render->frag_slots, render->frag_compare_sampler);
    count_resources(&render->finfo, render->frag_slots, &out.fragment_buffers,
                    &out.fragment_textures, &out.fragment_samplers);
@@ -869,6 +765,7 @@ rwa_render_create_linked(struct rwa_device *device,
       if (vcso_cached) {
          render->cached_vcso_entry = vcso_cached;
          render->vs_cso = vcso_cached->vs_cso;
+         render->vs_window_cso = vcso_cached->vs_window_cso;
          render->vinfo = vcso_cached->vinfo;
          memcpy(render->vert_slots, vcso_cached->vert_slots, sizeof(render->vert_slots));
          memcpy(render->vert_compare_sampler, vcso_cached->vert_compare_sampler,
@@ -951,13 +848,18 @@ rwa_render_create_linked(struct rwa_device *device,
       if (render->generated_vertex) ralloc_free(vs);
       goto fail;
    }
+   if (!prepare_filter_offsets(render, fs, why, why_size))
+      goto fail;
    render->fragment_nir = fs;
-   nir_shader *fs_prep = prepare_stage_nir(device, fs, &render->finfo, NULL, why, why_size);
+   link_fragment_inputs_by_name(fs, &render->finfo, &render->vinfo);
+   nir_shader *fs_prep = prepare_stage_nir(device, fs, &render->finfo, NULL, false, false, why, why_size);
    nir_shader *vs_prep = fs_prep && !render->vs_cso
-      ? prepare_stage_nir(device, vs, &render->vinfo, NULL, why, why_size) : NULL;
+      ? prepare_stage_nir(device, vs, &render->vinfo, NULL, false, false, why, why_size) : NULL;
+   nir_shader *vs_window_prep = fs_prep && vs_prep
+      ? prepare_stage_nir(device, vs, &render->vinfo, NULL, false, true, why, why_size) : NULL;
    if (render->generated_vertex) ralloc_free(vs);
-   if (!fs_prep || (!render->vs_cso && !vs_prep)) {
-      ralloc_free(fs_prep); ralloc_free(vs_prep);
+   if (!fs_prep || (!render->vs_cso && (!vs_prep || !vs_window_prep))) {
+      ralloc_free(fs_prep); ralloc_free(vs_prep); ralloc_free(vs_window_prep);
       goto fail;
    }
    /* CPU reflection/blend validation stays lock-free; hardware CSO creation takes cso_create_lock
@@ -965,18 +867,18 @@ rwa_render_create_linked(struct rwa_device *device,
    if (fetched) {
       const char *vn = render->vinfo.entry_point ? render->vinfo.entry_point : "the vertex shader";
       if (!build_vertex_state(&render->vinfo, shape, vn, device->screen, &render->vstate, why, why_size)) {
-         ralloc_free(fs_prep); ralloc_free(vs_prep);
+         ralloc_free(fs_prep); ralloc_free(vs_prep); ralloc_free(vs_window_prep);
          goto fail;
       }
    }
    if (!blend_tables_are_shaped_right(why, why_size)) {
-      ralloc_free(fs_prep); ralloc_free(vs_prep);
+      ralloc_free(fs_prep); ralloc_free(vs_prep); ralloc_free(vs_window_prep);
       goto fail;
    }
    struct pipe_blend_state blend;
-   if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
+   if (!blend_state_from_metal(shape, fs, device->screen, &blend, &out.blend_enabled_mask,
                                &out.color_write_masks, why, why_size)) {
-      ralloc_free(fs_prep); ralloc_free(vs_prep);
+      ralloc_free(fs_prep); ralloc_free(vs_prep); ralloc_free(vs_window_prep);
       goto fail;
    }
    if (!fragment_bitcode) {
@@ -1003,7 +905,7 @@ rwa_render_create_linked(struct rwa_device *device,
    if (argbuf_mask_of(&render->finfo, fn, &out.fragment_argbuf_mask, why, why_size) != 0 ||
        (!render->generated_vertex &&
         argbuf_mask_of(&render->vinfo, vn, &out.vertex_argbuf_mask, why, why_size) != 0)) {
-      ralloc_free(fs_prep); ralloc_free(vs_prep);
+      ralloc_free(fs_prep); ralloc_free(vs_prep); ralloc_free(vs_window_prep);
       goto fail;
    }
    if (out.vertex_argbuf_mask & out.vertex_stream_mask) {
@@ -1013,23 +915,21 @@ rwa_render_create_linked(struct rwa_device *device,
                          "and %s declares an argument buffer there: Metal has one table "
                          "behind -setVertexBuffer:offset:atIndex: and an index is either "
                          "a stream or a set", ffs(both) - 1, vn);
-      ralloc_free(fs_prep); ralloc_free(vs_prep);
+      ralloc_free(fs_prep); ralloc_free(vs_prep); ralloc_free(vs_window_prep);
       goto fail;
    }
 
    bool cso_ok;
    if (device->software) {
       RWA_LOCKED;
-      cso_ok = render_create_gallium_states(device, render, fs_prep, vs_prep,
+      cso_ok = render_create_gallium_states(device, render, fs_prep, vs_prep, vs_window_prep,
                                             vertex_bitcode, vertex_size, vertex_entry,
-                                            fetched, &blend, zs_format, samples,
-                                            why, why_size);
+                                            fetched, &blend, samples, why, why_size);
    } else {
       RWA_CSO_CREATE_LOCKED;
-      cso_ok = render_create_gallium_states(device, render, fs_prep, vs_prep,
+      cso_ok = render_create_gallium_states(device, render, fs_prep, vs_prep, vs_window_prep,
                                             vertex_bitcode, vertex_size, vertex_entry,
-                                            fetched, &blend, zs_format, samples,
-                                            why, why_size);
+                                            fetched, &blend, samples, why, why_size);
    }
    if (!cso_ok)
       goto fail;
@@ -1061,9 +961,15 @@ rwa_render_destroy(struct rwa_render *render)
       pipe->bind_vs_state(pipe, NULL);
       rwa_vertex_cso_release(render->device, render);
    }
-   if (render->yuv_fs_cso) {
+   for (unsigned i = 0; i < ARRAY_SIZE(render->yuv_fs_cso); i++) {
+      if (render->yuv_fs_cso[i]) {
+         pipe->bind_fs_state(pipe, NULL);
+         pipe->delete_fs_state(pipe, render->yuv_fs_cso[i]);
+      }
+   }
+   if (render->pointflip_fs_cso) {
       pipe->bind_fs_state(pipe, NULL);
-      pipe->delete_fs_state(pipe, render->yuv_fs_cso);
+      pipe->delete_fs_state(pipe, render->pointflip_fs_cso);
    }
    if (render->fs_cso) {
       pipe->bind_fs_state(pipe, NULL);
@@ -1077,12 +983,14 @@ rwa_render_destroy(struct rwa_render *render)
       pipe->bind_depth_stencil_alpha_state(pipe, NULL);
       pipe->delete_depth_stencil_alpha_state(pipe, render->dsa);
    }
-   if (render->rast_scissor) {
-      pipe->delete_rasterizer_state(pipe, render->rast_scissor);
+   for (unsigned i = 0; i < ARRAY_SIZE(render->alpha_states); i++) {
+      if (render->alpha_states[i].cso)
+         pipe->delete_depth_stencil_alpha_state(pipe, render->alpha_states[i].cso);
    }
-   if (render->rast) {
-      pipe->bind_rasterizer_state(pipe, NULL);
-      pipe->delete_rasterizer_state(pipe, render->rast);
+   pipe->bind_rasterizer_state(pipe, NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(render->rast_states); i++) {
+      if (render->rast_states[i].cso)
+         pipe->delete_rasterizer_state(pipe, render->rast_states[i].cso);
    }
    if (render->velem) {
       /* Unbound before deleted, and the vertex buffer unbound with it: the context holds

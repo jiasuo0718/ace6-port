@@ -85,3 +85,4 @@
 83-bsd%kern%kern_event.c.patch
 84-osfmk%arm64%loose_ends.c.patch
 85-config%newvers.pl.patch
+92-pexpert%gen%bootargs.c.patch

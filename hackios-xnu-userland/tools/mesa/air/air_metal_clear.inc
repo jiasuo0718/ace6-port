@@ -1,3 +1,60 @@
+static int
+resolve_color_attachments(struct pipe_context *pipe, const struct rwa_draw *draw,
+                          char *why, size_t why_size)
+{
+   if (!draw->resolve) return 0;
+   for (unsigned i = 0; i < draw->color_count; i++) {
+      struct rwa_texture *into = draw->resolve[i];
+
+      if (!into || !draw->color[i])
+         continue;
+      struct pipe_resource *from = draw->color[i]->res;
+      /* CoreAnimation names a resolve texture on passes whose attachment is NOT
+       * multisampled -- measured: 354 times in one 420 s run, all of them with
+       * storeAction 2 on a one-sample target. The driver draws those straight into
+       * the resolve texture and does not pass it here; the rest (a pass that loads,
+       * storeAction 4, another pixel format) is skipped rather than refused. */
+      if (from->nr_samples <= 1)
+         continue;
+      unsigned width = draw->color[i]->shape.width;
+      unsigned height = draw->color[i]->shape.height;
+      if (into->res->nr_samples > 1 || into->shape.width != width ||
+          into->shape.height != height ||
+          texture_format(into) != texture_format(draw->color[i])) {
+         say(why, why_size, "the resolve texture of colour attachment %u is %ux%u of "
+                            "format %u with %u samples, and the attachment is %ux%u "
+                            "of format %u with %u", i, into->shape.width,
+             into->shape.height, into->shape.pixel_format, into->res->nr_samples,
+             width, height, draw->color[i]->shape.pixel_format, from->nr_samples);
+         return -1;
+      }
+      /* GLD's yInvert resolve variant means the destination's row order is the source's
+       * reverse. Gallium spells a flipped read as a negative source height whose y is the
+       * one-past-end coordinate, the same form the state tracker emits for a reverse blit.
+       */
+      int src_y = 0;
+      int src_height = (int)height;
+      if ((draw->resolve_yinvert_mask & (1u << i)) != 0) {
+         src_y = (int)height;
+         src_height = -(int)height;
+      }
+      texture_written(into);
+      pipe->blit(pipe, &(struct pipe_blit_info){
+         .src = { .resource = from, .level = draw->color[i]->first_level,
+                  .format = texture_format(draw->color[i]),
+                  .box = { .x = 0, .y = src_y, .z = (int)draw->color[i]->first_layer,
+                           .width = (int)width, .height = src_height, .depth = 1 } },
+         .dst = { .resource = into->res, .level = into->first_level,
+                  .format = texture_format(into),
+                  .box = { .x = 0, .y = 0, .z = (int)into->first_layer,
+                           .width = (int)width, .height = (int)height, .depth = 1 } },
+         .mask = PIPE_MASK_RGBA,
+         .filter = PIPE_TEX_FILTER_NEAREST,
+      });
+   }
+   return 0;
+}
+
 /* Render-pass clears run without a pipeline or shader bindings. */
 static void
 clear_bound_attachments(struct pipe_context *pipe, const struct rwa_draw *draw)
@@ -100,5 +157,5 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
                        (draw->clear_stencil && format_has_stencil(draw->depth->res->format))))
       texture_written(draw->depth);
    pipe_resource_reference(&fb.zsbuf.texture, NULL);
-   return 0;
+   return resolve_color_attachments(pipe, draw, why, why_size);
 }

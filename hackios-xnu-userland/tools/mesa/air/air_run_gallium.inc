@@ -57,7 +57,7 @@ bind_software_constants(struct pipe_context *pipe, nir_shader *shader)
 }
 
 static void
-finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool software)
 {
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
     * variable, because that is the one form both of these drivers can be served from
@@ -95,7 +95,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
    static const nir_lower_compute_system_values_options cs_options = { 0 };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_options);
    /*
-    * nir_lower_io_use_interpolated_input_intrinsics, and WITHOUT it every varying
+    * ir3 needs nir_lower_io_use_interpolated_input_intrinsics. Without it every varying
     * was FLAT on the Adreno while softpipe interpolated it. Mesa's own comment on the
     * flag says exactly why: without it nir_lower_io "generates regular load_input
     * intrinsics and interpolation information must be inferred from the list of input
@@ -105,13 +105,20 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
     * does `so->inputs[n].flat = !coord` and only builds `coord` for
     * load_interpolated_input, so a plain load_input is flat, full stop.
     *
-    * What that cost: the one draw in this project whose varying actually varies --
-    * Apple's texturedVertex2D handing a texcoord to texturedFragment2D* -- read the
-    * provoking vertex's texcoord at every fragment on the phone, and the picture looked
-    * VERTICALLY FLIPPED for three boots (docs/metal.md 10.26, 10.32). It is not flipped.
-    * The quad's pixel (0,0) sits in the triangle whose last vertex carries uv (0,1), so
-    * flat shading hands it texel (0,3) -- `100 203 303 400`, bit for bit the number the
-    * device printed, and reproduced here on softpipe by forcing INTERP_MODE_FLAT.
+    * The software rasterizers need the opposite form: llvmpipe interpolates outside the
+    * fragment shader and derives each coefficient's usage mask from the input variables,
+    * and softpipe's nir_to_tgsi reads the same variables. Passing the intrinsic form
+    * there reaches nir_to_tgsi as an unsupported load_barycentric_pixel and crashes the
+    * harness before the draw.
+    *
+    * What the ir3 form cost when it was missing: the one draw in this project whose
+    * varying actually varies -- Apple's texturedVertex2D handing a texcoord to
+    * texturedFragment2D* -- read the provoking vertex's texcoord at every fragment on
+    * the phone, and the picture looked VERTICALLY FLIPPED for three boots
+    * (docs/metal.md 10.26, 10.32). It is not flipped. The quad's pixel (0,0) sits in
+    * the triangle whose last vertex carries uv (0,1), so flat shading hands it texel
+    * (0,3) -- `100 203 303 400`, bit for bit the number the device printed, and
+    * reproduced here on softpipe by forcing INTERP_MODE_FLAT.
     *
     * Why nothing caught it: the 255 fragment shaders compared pixel by pixel are drawn
     * over the generated vertex stage, which gives every vertex the SAME texcoord -- flat
@@ -120,6 +127,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
     * (tools/mesa/air-ir3.patch): the tool was lowering correctly while the two harnesses
     * that actually draw were not.
     */
-   NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
-            type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
+   if (!software)
+      NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+               type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
 }

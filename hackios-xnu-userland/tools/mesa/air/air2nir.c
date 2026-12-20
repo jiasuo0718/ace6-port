@@ -376,10 +376,13 @@ eval_module(const struct module_ref *mod)
    }
 
    struct eval_state st = { .info = &info };
-   nir_shader_intrinsics_pass(nir, fold_buffer_loads, nir_metadata_control_flow, &st);
 
    /* Fold what the loads made foldable, and nothing else: no algebraic
-    * rewriting, so the arithmetic is IEEE and comparable with LLVM's.
+    * rewriting, so the arithmetic is IEEE and comparable with LLVM's. One
+    * replacement can make another load's offset constant -- a pointer select
+    * carries one load behind a bcsel of two constant offsets -- so replacing
+    * buffer loads is part of the fixed-point loop rather than a single pass
+    * before it.
     *
     * Control flow is simplified, though, and that is not a rewriting of any
     * arithmetic: once a comparison has folded, the branch under it is dead and
@@ -392,6 +395,9 @@ eval_module(const struct module_ref *mod)
    unsigned rounds = 0;
    do {
       progress = false;
+      st.folded_a_load = false;
+      nir_shader_intrinsics_pass(nir, fold_buffer_loads, nir_metadata_control_flow, &st);
+      progress |= st.folded_a_load;
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       NIR_PASS(progress, nir, nir_opt_dce);

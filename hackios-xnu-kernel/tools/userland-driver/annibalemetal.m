@@ -226,6 +226,20 @@ struct rwa_render_shape {
 	 * writeMask is All. */
 	struct rwa_color_blend color_blend[8];
 	unsigned color_blend_count;
+	/* APPENDED with the blend entries: the GL compatibility half of the pipeline
+	 * descriptor. air_metal_render.h carries the field meanings; both copies are still
+	 * rebuilt together, and the harvest file versions itself by this struct's size. */
+	unsigned opengl_mode_enabled;
+	unsigned rasterization_disabled;
+	unsigned logic_operation_enabled;
+	unsigned logic_operation;
+	unsigned alpha_test_enabled;
+	unsigned alpha_test_function;
+	unsigned point_smooth_enabled;
+	unsigned clip_distance_enable_mask;
+	unsigned alpha_to_coverage_enabled;
+	unsigned alpha_to_one_enabled;
+	unsigned depth_stencil_write_disabled;
 };
 struct rwa_render_info {
 	unsigned vertex_buffers, fragment_buffers, fragment_textures, fragment_samplers;
@@ -322,6 +336,23 @@ struct rwa_draw {
 	struct rwa_texture *const *resolve;
 	unsigned discard;   /* colour attachments the pass does not load (bit i) */
 	const float *blend_color;   /* { r, g, b, a } or NULL for {0, 0, 0, 0} */
+	unsigned provoking_vertex_mode;
+	unsigned viewport_transform_disabled;
+	unsigned primitive_restart_mode;
+	unsigned resolve_yinvert_mask;
+	unsigned pass_opengl_mode_enabled;
+	unsigned point_coord_yflip_enabled;
+	float alpha_test_reference;
+
+	/* The stencil attachment when it is not the texture `depth` carries: Metal allows
+	 * the two attachments of a pass to be two textures (a Depth32Float beside a
+	 * Stencil8), which this GPU cannot map onto two buffers -- stencil lives nowhere
+	 * but beside a depth channel. The depth texture is the pass's zsbuf and the
+	 * stencil aspect operates on its combined storage; the stencil texture's own
+	 * bytes take no part yet. air_metal_render.h carries the whole of it. */
+	struct rwa_texture *stencil;
+	unsigned cull_mode, front_facing_winding, triangle_fill_mode;
+	float depth_bias, depth_bias_slope_scale, depth_bias_clamp;
 };
 
 /*
@@ -431,11 +462,12 @@ _Static_assert((int)MTLColorWriteMaskNone == 0 && (int)MTLColorWriteMaskAlpha ==
  * the failure that is invisible.
  */
 _Static_assert(sizeof(struct rwa_color_blend) == 32 &&
-		   sizeof(struct rwa_render_shape) == 1052 &&
+		   sizeof(struct rwa_render_shape) == 1096 &&
 		   offsetof(struct rwa_render_shape, vertex_attribute) == 48 &&
 		   offsetof(struct rwa_render_shape, vertex_layout) == 420 &&
 		   offsetof(struct rwa_render_shape, color_blend) == 792 &&
-		   offsetof(struct rwa_render_shape, color_blend_count) == 1048,
+		   offsetof(struct rwa_render_shape, color_blend_count) == 1048 &&
+		   offsetof(struct rwa_render_shape, opengl_mode_enabled) == 1052,
 	       "struct rwa_render_shape here is not the shape air_metal.c asserts: a field "
 	       "was added in the middle, or only one of the two copies was rebuilt");
 _Static_assert(sizeof(struct rwa_render_info) == 116 &&
@@ -443,6 +475,20 @@ _Static_assert(sizeof(struct rwa_render_info) == 116 &&
 		   offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
 	       "struct rwa_render_info here is not the shape air_metal.c asserts, and this "
 	       "one the LIBRARY writes into: too short is a buffer overrun");
+_Static_assert((int)MTLCullModeNone == 0 && (int)MTLCullModeFront == 1 && (int)MTLCullModeBack == 2 &&
+		   (int)MTLWindingClockwise == 0 && (int)MTLWindingCounterClockwise == 1 &&
+		   (int)MTLTriangleFillModeFill == 0 && (int)MTLTriangleFillModeLines == 1,
+	       "MTL rasterizer enums are not what air_metal_rast.inc assumes");
+_Static_assert(sizeof(struct rwa_draw) == 376 &&
+		   offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
+		   offsetof(struct rwa_draw, pass_opengl_mode_enabled) == 328 &&
+		   offsetof(struct rwa_draw, point_coord_yflip_enabled) == 332 &&
+		   offsetof(struct rwa_draw, alpha_test_reference) == 336 &&
+		   offsetof(struct rwa_draw, stencil) == 344 &&
+		   offsetof(struct rwa_draw, cull_mode) == 352 && offsetof(struct rwa_draw, depth_bias) == 364 &&
+		   offsetof(struct rwa_draw, depth_bias_clamp) == 372,
+	       "struct rwa_draw here is not the shape air_metal.c asserts: pass state was "
+	       "inserted in the middle, or only one of the two copies was rebuilt");
 
 /*
  * WHOSE SENTENCE THIS IS. Every line this driver writes goes through here, and the reason
@@ -476,6 +522,10 @@ static void ensure_function_reflection(void);
 /* Buffer teardown instrumentation, gated on ANNIBALE_METAL_LOG_VERBOSE=1. When enabled, records
  * the first 32 buffers of a process and then every 256th. */
 static uint64_t rw_dealloc_count;
+/* Buffers and textures alive in this process, for the periodic "command buffers" line: an
+ * application that keeps making them without letting go shows here before its GPU handles (8192
+ * a client in the kernel) run out. */
+static int64_t rw_buffers_alive, rw_textures_alive;
 static bool
 rw_dealloc_print(void)
 {
@@ -964,7 +1014,7 @@ struct gem_close { uint32_t handle, pad; };
 /* Every form of every draw method records through this one, indexed or not: the thirteen
  * lines that copy the encoder's state into the work item are the same either way, and two
  * copies of them are how one form ends up carrying state the other does not. */
-- (void)recordPassClear;
+- (void)recordPassClearBeforeEnding:(BOOL)ending;
 - (void)recordDraw:(NSUInteger)primitive
        vertexStart:(NSUInteger)start
 	     count:(NSUInteger)count
@@ -1019,6 +1069,7 @@ struct rw_g32_vattr_meta;
 @interface AnnibaleMetalTexture : _MTLResource {
 	AnnibaleMetalDevice *_owner;
 	struct rwa_texture *_texture;
+	struct rwa_texture *_rotationStorage;
 	struct rwa_texture_shape _shape;
 	CFTypeRef _iosurface;
 	NSUInteger _iosurfacePlane;
@@ -1036,6 +1087,8 @@ struct rw_g32_vattr_meta;
 	iosurface:(CFTypeRef)surface plane:(NSUInteger)plane;
 - (void)annibaleApplyDescriptorSwizzle:(id)descriptor;
 @property (readonly) struct rwa_texture *mesaTexture;
+@property (readonly) struct rwa_texture *annibaleRotationStorage;
+- (void)annibaleSetRotationStorage:(struct rwa_texture *)storage;
 /* The buffer a texture made by -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]
  * lies over: kept alive by the texture and answered by -buffer, as Metal does. */
 - (void)annibaleSetBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow;
@@ -1115,6 +1168,7 @@ static volatile unsigned commit_in_flight;   /* defined in annibalemetal_command
 #include "annibalemetal_prewarm.inc"   /* pipeline harvest and the boot-time replay of it */
 #include "annibalemetal_reflection.inc"
 #include "annibalemetal_function_reflection.inc"   /* arguments of [[stitchable]] functions */
+#include "annibalemetal_glvm.inc"
 
 
 #include "annibalemetal_device.inc"

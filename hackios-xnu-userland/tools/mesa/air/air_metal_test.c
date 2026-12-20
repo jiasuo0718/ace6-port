@@ -59,6 +59,8 @@
  *   air_metal_test --attrib-sweep VERTEXLIB FRAGMENTLIB FRAGMENTFUNCTION
  *   air_metal_test --argbufs FILE[.metallib|.bc] [FUNCTION]
  *   air_metal_test --draw-argbuf SETMODULE DIRECTMODULE
+ *   air_metal_test --draw-windowspace VERTEX.bc FRAGMENT.bc
+ *   air_metal_test --draw-resolve-yinvert VERTEX.bc FRAGMENT.bc
  */
 
 #include <errno.h>
@@ -517,6 +519,9 @@ element_name(unsigned element)
 #include "air_metal_test_attrib.inc"
 #include "air_metal_test_argbuf.inc"
 #include "air_metal_test_blend.inc"
+#include "air_metal_test_fbfetch.inc"
+#include "air_metal_test_windowspace.inc"
+#include "air_metal_test_resolve.inc"
 
 int
 main(int argc, char **argv)
@@ -600,7 +605,19 @@ main(int argc, char **argv)
          fprintf(stderr, "usage: %s --draw-blend FILE.metallib FUNCTION\n", argv[0]);
          return 2;
       }
-      return run_blend(argv[2], argv[3]);
+      return run_blend(argv[2], argv[3], false);
+   }
+
+   /* --draw-blend-dual is the same equations over a hand-written fragment that declares
+    * [[color(0), index(1)]]. The ordinary mode must refuse dual-source factors because
+    * its textured fragment has no such output; this mode must serve and measure them.
+    */
+   if (argc >= 2 && !strcmp(argv[1], "--draw-blend-dual")) {
+      if (argc < 4) {
+         fprintf(stderr, "usage: %s --draw-blend-dual FILE.bc FUNCTION\n", argv[0]);
+         return 2;
+      }
+      return run_blend(argv[2], argv[3], true);
    }
 
    if (argc >= 2 && !strcmp(argv[1], "--fbfetch")) {
@@ -712,6 +729,22 @@ main(int argc, char **argv)
                         argc > 6 ? argv[6] : NULL);
    }
 
+   if (argc >= 2 && !strcmp(argv[1], "--draw-windowspace")) {
+      if (argc < 4) {
+         fprintf(stderr, "usage: air_metal_test --draw-windowspace VERTEX.bc FRAGMENT.bc\n");
+         return 2;
+      }
+      return run_windowspace(argv[2], argv[3]);
+   }
+
+   if (argc >= 2 && !strcmp(argv[1], "--draw-resolve-yinvert")) {
+      if (argc < 4) {
+         fprintf(stderr, "usage: air_metal_test --draw-resolve-yinvert VERTEX.bc FRAGMENT.bc\n");
+         return 2;
+      }
+      return run_resolve_yinvert(argv[2], argv[3]);
+   }
+
    if (argc >= 2 && !strcmp(argv[1], "--draw-vertex")) {
       if (argc < 5) {
          fprintf(stderr, "usage: air_metal_test --draw-vertex FILE.metallib VERTEXFUNCTION "
@@ -743,7 +776,9 @@ main(int argc, char **argv)
                       "       air_metal_test --draw-attrib VERTEXLIB VERTEXFUNCTION "
                       "FRAGMENTLIB FRAGMENTFUNCTION [GATEDVERTEXFUNCTION]\n"
                       "       air_metal_test --attrib-sweep VERTEXLIB FRAGMENTLIB "
-                      "FRAGMENTFUNCTION\n");
+                      "FRAGMENTFUNCTION\n"
+                      "       air_metal_test --draw-windowspace VERTEX.bc FRAGMENT.bc\n"
+                      "       air_metal_test --draw-resolve-yinvert VERTEX.bc FRAGMENT.bc\n");
       return 2;
    }
 

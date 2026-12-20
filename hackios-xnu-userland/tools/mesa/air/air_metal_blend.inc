@@ -6,14 +6,97 @@
  * with MTLPixelFormatInvalid == 0), included by air_metal.c.
  */
 
+/* MTLLogicOperation as pipe_logicop. Metal uses the D3D ordering -- Copy is 2 and
+ * And is 6 -- while Gallium uses the OpenGL ordering, where Copy is 12 and And is 8.
+ * The table is written out because the two orderings share only Clear at zero.
+ */
 static bool
-blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen *screen,
-                       struct pipe_blend_state *out, unsigned *enabled_mask,
-                       unsigned *write_masks, char *why, size_t why_size)
+logic_operation_from_metal(unsigned op, unsigned *out, char *why, size_t why_size)
+{
+   static const unsigned ops[] = {
+      PIPE_LOGICOP_CLEAR,         /* MTLLogicOperationClear */
+      PIPE_LOGICOP_SET,           /* ...Set */
+      PIPE_LOGICOP_COPY,          /* ...Copy */
+      PIPE_LOGICOP_COPY_INVERTED, /* ...CopyInverted */
+      PIPE_LOGICOP_NOOP,          /* ...NoOp */
+      PIPE_LOGICOP_INVERT,        /* ...Invert */
+      PIPE_LOGICOP_AND,           /* ...And */
+      PIPE_LOGICOP_NAND,          /* ...Nand */
+      PIPE_LOGICOP_OR,            /* ...Or */
+      PIPE_LOGICOP_NOR,           /* ...Nor */
+      PIPE_LOGICOP_XOR,           /* ...Xor */
+      PIPE_LOGICOP_EQUIV,         /* ...Equiv */
+      PIPE_LOGICOP_AND_REVERSE,   /* ...AndReverse */
+      PIPE_LOGICOP_AND_INVERTED,  /* ...AndInverted */
+      PIPE_LOGICOP_OR_REVERSE,    /* ...OrReverse */
+      PIPE_LOGICOP_OR_INVERTED,   /* ...OrInverted */
+   };
+   if (op >= ARRAY_SIZE(ops)) {
+      say(why, why_size, "logicOperation is %u, which is not one of MTLLogicOperation's sixteen",
+          op);
+      return false;
+   }
+   *out = ops[op];
+   return true;
+}
+
+/* A declaration is enough here: whether the shader stores a useful value is the shader's
+ * own correctness question, while the blender's factor has a defined source only when the
+ * output exists in the interface.
+ */
+static bool
+fragment_has_dual_source_output(nir_shader *fs, unsigned rt)
+{
+   if (!fs)
+      return false;
+   nir_foreach_shader_out_variable(var, fs)
+      if (var->data.location == FRAG_RESULT_DATA0 + rt && var->data.index == 1)
+         return true;
+   return false;
+}
+
+static bool
+source1_factor_allowed(unsigned f, unsigned rt, nir_shader *fs, struct pipe_screen *screen,
+                       const char *what, char *why, size_t why_size)
+{
+   if (!blend_factor_is_source1(f))
+      return true;
+   if (rt >= screen->caps.max_dual_source_render_targets) {
+      say(why, why_size, "%s is %s, a dual-source factor on colour attachment %u, and %s "
+                         "reports %u dual-source render target%s", what,
+          blend_factor_name(f), rt, screen->get_name(screen),
+          screen->caps.max_dual_source_render_targets,
+          screen->caps.max_dual_source_render_targets == 1 ? "" : "s");
+      return false;
+   }
+   if (!fragment_has_dual_source_output(fs, rt)) {
+      say(why, why_size, "%s is %s, and the fragment function has no output at "
+                         "[[color(%u), index(1)]] for it to read", what,
+          blend_factor_name(f), rt);
+      return false;
+   }
+   return true;
+}
+
+static bool
+blend_state_from_metal(const struct rwa_render_shape *shape, nir_shader *fs,
+                       struct pipe_screen *screen, struct pipe_blend_state *out,
+                       unsigned *enabled_mask, unsigned *write_masks, char *why,
+                       size_t why_size)
 {
    *out = (struct pipe_blend_state){ .rt[0].colormask = PIPE_MASK_RGBA };
    *enabled_mask = 0;
    *write_masks = 0;
+
+   out->logicop_enable = shape->logic_operation_enabled ? 1 : 0;
+   if (out->logicop_enable) {
+      unsigned op;
+      if (!logic_operation_from_metal(shape->logic_operation, &op, why, why_size))
+         return false;
+      out->logicop_func = op;
+   }
+   out->alpha_to_coverage = shape->alpha_to_coverage_enabled ? 1 : 0;
+   out->alpha_to_one = shape->alpha_to_one_enabled ? 1 : 0;
 
    if (shape->color_blend_count == 0) {
       bool sparse = false;
@@ -94,23 +177,31 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
       rt->alpha_func = v;
 
       snprintf(what, sizeof(what), "colour attachment %u's sourceRGBBlendFactor", i);
-      if (!blend_factor_from_metal(b->source_rgb_blend_factor, false, &v, what, why,
+      if (!source1_factor_allowed(b->source_rgb_blend_factor, i, fs, screen, what, why,
+                                  why_size) ||
+          !blend_factor_from_metal(b->source_rgb_blend_factor, false, &v, what, why,
                                    why_size))
          return false;
       rt->rgb_src_factor = v;
       snprintf(what, sizeof(what), "colour attachment %u's destinationRGBBlendFactor", i);
-      if (!blend_factor_from_metal(b->destination_rgb_blend_factor, false, &v, what, why,
+      if (!source1_factor_allowed(b->destination_rgb_blend_factor, i, fs, screen, what,
+                                  why, why_size) ||
+          !blend_factor_from_metal(b->destination_rgb_blend_factor, false, &v, what, why,
                                    why_size))
          return false;
       rt->rgb_dst_factor = v;
       snprintf(what, sizeof(what), "colour attachment %u's sourceAlphaBlendFactor", i);
-      if (!blend_factor_from_metal(b->source_alpha_blend_factor, true, &v, what, why,
+      if (!source1_factor_allowed(b->source_alpha_blend_factor, i, fs, screen, what, why,
+                                  why_size) ||
+          !blend_factor_from_metal(b->source_alpha_blend_factor, true, &v, what, why,
                                    why_size))
          return false;
       rt->alpha_src_factor = v;
       snprintf(what, sizeof(what), "colour attachment %u's destinationAlphaBlendFactor",
                i);
-      if (!blend_factor_from_metal(b->destination_alpha_blend_factor, true, &v, what, why,
+      if (!source1_factor_allowed(b->destination_alpha_blend_factor, i, fs, screen, what,
+                                  why, why_size) ||
+          !blend_factor_from_metal(b->destination_alpha_blend_factor, true, &v, what, why,
                                    why_size))
          return false;
       rt->alpha_dst_factor = v;

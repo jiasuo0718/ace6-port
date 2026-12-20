@@ -165,10 +165,38 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    unsigned zs_format = render->shape.depth_format ? render->shape.depth_format
                                                    : render->shape.stencil_format;
-   if (!!draw->depth != !!zs_format) {
-      say(why, why_size, "%s and %s", draw->depth ? "the pass has a depth attachment"
-                                                  : "the pass has no depth attachment",
+   /* Metal allows the depth and stencil attachments of a pass to be two textures, and
+    * the pipeline's two formats then differ -- a Depth32Float beside a Stencil8. This
+    * GPU keeps stencil nowhere but beside a depth channel, so such a pass has its zsbuf
+    * chosen here rather than inherited: it is the DEPTH texture, whose storage carries
+    * the stencil channel for exactly this pass (texture_make). The stencil texture's
+    * own memory is not part of the pass at all yet -- the aspect copies that would
+    * carry its bytes in and out are rwa_draw.stencil's unfinished half -- and what the
+    * pass honours exactly is the depth aspect, the clear and the intra-pass stencil
+    * test against whatever this pass itself has written.
+    */
+   bool separate_zs = render->shape.depth_format && render->shape.stencil_format &&
+                      render->shape.depth_format != render->shape.stencil_format;
+   if (!!(draw->depth || draw->stencil) != !!zs_format) {
+      say(why, why_size, "%s and %s", (draw->depth || draw->stencil) ?
+             "the pass has a depth attachment" : "the pass has no depth attachment",
           zs_format ? "the pipeline was made with one" : "the pipeline was made without one");
+      return -1;
+   }
+   if (separate_zs) {
+      if (!draw->depth || !draw->stencil || draw->depth == draw->stencil) {
+         say(why, why_size, "the pipeline was made with a depth attachment of pixel format "
+                            "%u and a stencil attachment of %u, which are two textures of a "
+                            "pass, and this draw brings %s", render->shape.depth_format,
+             render->shape.stencil_format,
+             !draw->depth ? "no depth attachment" :
+             !draw->stencil ? "no stencil attachment" : "one texture for both");
+         return -1;
+      }
+   } else if (draw->stencil) {
+      say(why, why_size, "the pass carries a separate stencil attachment and the pipeline "
+                         "was made with depth format %u and stencil format %u",
+          render->shape.depth_format, render->shape.stencil_format);
       return -1;
    }
 
@@ -385,6 +413,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    if (draw->depth) {
       struct rwa_texture *t = draw->depth;
+      unsigned want_format = separate_zs ? render->shape.depth_format : zs_format;
       if (!attachment_shape_fits(t, samples, "the depth attachment", why, why_size))
          return -1;
       if (!format_is_depth_stencil(t->res->format)) {
@@ -392,9 +421,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
              t->format_name);
          return -1;
       }
-      if (t->shape.pixel_format != zs_format) {
+      if (t->shape.pixel_format != want_format) {
          say(why, why_size, "the depth attachment is pixel format %u and the pipeline's is "
-                            "%u", t->shape.pixel_format, zs_format);
+                            "%u", t->shape.pixel_format, want_format);
          return -1;
       }
       if (!(t->res->bind & PIPE_BIND_DEPTH_STENCIL)) {
@@ -408,6 +437,29 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       w = !have_size ? tw : MIN2(w, tw);   /* a depth-only pass: its size */
       h = !have_size ? th : MIN2(h, th);
       have_size = true;
+   }
+   if (draw->stencil) {
+      /* The separate stencil attachment. Its memory takes no part in the pass yet --
+       * the zsbuf is the depth texture, whose own stencil channel is what the test
+       * reads -- so what is checked here is that the attachment is one the pass could
+       * honour if the aspect copies existed: the shape, the format the pipeline names,
+       * and a size no smaller than the draw's, since a stencil test windowed outside
+       * its texture would be reading nothing.
+       */
+      struct rwa_texture *t = draw->stencil;
+      if (!attachment_shape_fits(t, samples, "the stencil attachment", why, why_size))
+         return -1;
+      if (t->shape.pixel_format != render->shape.stencil_format) {
+         say(why, why_size, "the stencil attachment is pixel format %u and the pipeline's "
+                            "is %u", t->shape.pixel_format, render->shape.stencil_format);
+         return -1;
+      }
+      if (!(t->res->bind & PIPE_BIND_DEPTH_STENCIL)) {
+         say(why, why_size, "the stencil attachment (%s) was made without "
+                            "MTLTextureUsageRenderTarget, so the GPU was never told it "
+                            "could be drawn into", t->format_name);
+         return -1;
+      }
    }
 
 
@@ -440,22 +492,40 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "combined NV12 sampling in a vertex stage is unsupported");
       return -1;
    }
+   if (render->filter_count && !bind_filter_offsets(render, draw, why, why_size))
+      return -1;
+   /* ir3's PNTC replacement is already the orientation Metal produces with
+    * pointCoordYFlipEnabled set. A pass with the flag clear therefore needs the
+    * shader-level inverse, not a pass with the flag set.
+    */
+   bool point_yflip = !draw->point_coord_yflip_enabled && render->uses_point_coord;
    void *fragment_cso = render->fs_cso;
+   if (point_yflip && !(fyuv.mask || fyuv.rgb2p)) {
+      if (!render->pointflip_fs_cso) {
+         render->pointflip_fs_cso = make_stage_cso(device, render->fragment_nir,
+                                                   &render->finfo, NULL, true,
+                                                   why, why_size);
+         if (!render->pointflip_fs_cso)
+            return -1;
+      }
+      fragment_cso = render->pointflip_fs_cso;
+   }
    if (fyuv.mask || fyuv.rgb2p) {
-      if (!render->yuv_fs_cso || memcmp(&fyuv, &render->yuv, sizeof(fyuv)) != 0) {
+      unsigned slot = point_yflip ? 1 : 0;
+      if (!render->yuv_fs_cso[slot] || memcmp(&fyuv, &render->yuv[slot], sizeof(fyuv)) != 0) {
          void *variant = make_stage_cso(device, render->fragment_nir, &render->finfo,
-                                         &fyuv, why, why_size);
+                                         &fyuv, point_yflip, why, why_size);
          if (!variant)
             return -1;
-         if (render->yuv_fs_cso) {
+         if (render->yuv_fs_cso[slot]) {
             state_forget(device);
             pipe->bind_fs_state(pipe, NULL);
-            pipe->delete_fs_state(pipe, render->yuv_fs_cso);
+            pipe->delete_fs_state(pipe, render->yuv_fs_cso[slot]);
          }
-         render->yuv_fs_cso = variant;
-         render->yuv = fyuv;
+         render->yuv_fs_cso[slot] = variant;
+         render->yuv[slot] = fyuv;
       }
-      fragment_cso = render->yuv_fs_cso;
+      fragment_cso = render->yuv_fs_cso[slot];
    }
 
    /* The framebuffer, from the caller's own textures. A surface is plain value data
@@ -515,6 +585,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    float znear = draw->depth_range ? draw->depth_range[0] : 0.0f;
    float zfar = draw->depth_range ? draw->depth_range[1] : 1.0f;
+   /* GLD has already folded OpenGL's [-1, 1] depth mapping into the viewport it passes:
+    * AppleMetalGLRenderer's initial shared viewport state is zscale 0.5 and ztranslate
+    * 0.5, and its setViewport: call forwards exactly those coefficients. The pass flag
+    * selects only the clip volume in the rasterizer state; applying the half-range
+    * mapping again would map z = 0 to 0.75 instead of 0.5.
+    */
+   float zscale = zfar - znear;
+   float ztranslate = znear;
    /* Preserve the viewport transform outside the attachment. The framebuffer and scissor
     * clip rasterization; clipping this rectangle would rescale the vertex positions. */
    float vx = 0.0f, vy = 0.0f, vw = (float)w, vh = (float)h;
@@ -524,7 +602,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       vw = draw->viewport[2];
       vh = draw->viewport[3];
    }
-   state_viewport(device, &(struct pipe_viewport_state){
+   struct pipe_viewport_state viewport = {
       /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
        * here. Metal's render-target origin is the top left and its NDC y points up, so clip
        * y = +1 belongs in memory row 0; a positive y scale puts clip y = -1 there, which is
@@ -539,8 +617,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        *
        * The rectangle goes in the same two numbers: with the y scale negative, its translate
        * is the row of clip y = +1, which is the rectangle's TOP edge plus half its height. */
-      .scale = { vw / 2.0f, -(vh / 2.0f), zfar - znear },
-      .translate = { vx + vw / 2.0f, vy + vh / 2.0f, znear } });
+      .scale = { vw / 2.0f, -(vh / 2.0f), zscale },
+      .translate = { vx + vw / 2.0f, vy + vh / 2.0f, ztranslate } };
+   state_viewport(device, &viewport);
 
    /* Metal keeps the reference value on the encoder and not in the state object, so it
     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
@@ -561,24 +640,59 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * scissor is minx/miny/maxx/maxy from the attachment's top left, with maxx and maxy
     * exclusive. Scissor enable is part of the rasterizer state, so it is turned on with the
     * rectangle and off without one -- the render's own rasterizer state does not clip.
+    *
+    * A disabled viewport transform still clips x/y to the viewport rectangle on native Metal,
+    * even when the encoder's scissor is explicitly larger; z is unclipped. Gallium's
+    * window-space position bypasses that clip together with the transform, so the viewport
+    * half is folded into the effective scissor here. GLD's blit rectangles are integral;
+    * for a fractional viewport this integer scissor is necessarily the pixel-granular
+    * approximation of a geometric clip.
     */
+   struct pipe_scissor_state clip = {
+      .minx = 0, .miny = 0, .maxx = w, .maxy = h,
+   };
+   bool clip_enabled = false;
    if (draw->scissor != NULL) {
-      state_scissor(device, &(struct pipe_scissor_state){
-         .minx = (unsigned)CLAMP((float)draw->scissor[0], 0.0f, (float)w),
-         .miny = (unsigned)CLAMP((float)draw->scissor[1], 0.0f, (float)h),
-         .maxx = (unsigned)CLAMP((float)(draw->scissor[0] + draw->scissor[2]), 0.0f, (float)w),
-         .maxy = (unsigned)CLAMP((float)(draw->scissor[1] + draw->scissor[3]), 0.0f, (float)h) });
+      clip.minx = (unsigned)CLAMP((float)draw->scissor[0], 0.0f, (float)w);
+      clip.miny = (unsigned)CLAMP((float)draw->scissor[1], 0.0f, (float)h);
+      clip.maxx = (unsigned)CLAMP((float)(draw->scissor[0] + draw->scissor[2]), 0.0f, (float)w);
+      clip.maxy = (unsigned)CLAMP((float)(draw->scissor[1] + draw->scissor[3]), 0.0f, (float)h);
+      clip_enabled = true;
    }
+   if (draw->viewport_transform_disabled) {
+      unsigned vp_minx = (unsigned)CLAMP(vx, 0.0f, (float)w);
+      unsigned vp_miny = (unsigned)CLAMP(vy, 0.0f, (float)h);
+      unsigned vp_maxx = (unsigned)CLAMP(vx + vw, 0.0f, (float)w);
+      unsigned vp_maxy = (unsigned)CLAMP(vy + vh, 0.0f, (float)h);
+      if (vp_minx != 0 || vp_miny != 0 || vp_maxx != w || vp_maxy != h) {
+         clip.minx = MAX2(clip.minx, vp_minx);
+         clip.miny = MAX2(clip.miny, vp_miny);
+         clip.maxx = MIN2(clip.maxx, vp_maxx);
+         clip.maxy = MIN2(clip.maxy, vp_maxy);
+         clip_enabled = true;
+      }
+   }
+   if (clip.maxx < clip.minx)
+      clip.maxx = clip.minx;
+   if (clip.maxy < clip.miny)
+      clip.maxy = clip.miny;
+   if (clip_enabled)
+      state_scissor(device, &clip);
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
     * behaviour with no MTLDepthStencilState set: no test and no write. A pass without a
     * depth/stencil attachment also takes the zeroed one: Metal skips both tests there,
     * while freedreno's batch_draw_tracking reads pfb->zsbuf.texture whenever the bound
     * state enables either test (MapKit's snapshot service crashed on that NULL).
     */
-   state_objects(device, render->blend,
-                 draw->depth_stencil && draw->depth ? draw->depth_stencil->cso : render->dsa,
-                 draw->scissor != NULL ? render->rast_scissor : render->rast,
-                 render->vs_cso, fragment_cso);
+   void *rast = rast_state_for_draw(render, draw, clip_enabled, why, why_size);
+   if (!rast)
+      return -1;
+   void *depth_cso = alpha_state_for_draw(render, draw, why, why_size);
+   if (!depth_cso)
+      return -1;
+   void *vs_cso = draw->viewport_transform_disabled && render->vs_window_cso
+                     ? render->vs_window_cso : render->vs_cso;
+   state_objects(device, render->blend, depth_cso, rast, vs_cso, fragment_cso);
 
    /*
     * The vertex state, bound on BOTH paths and never NULL.
@@ -690,7 +804,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       struct pipe_draw_info info = {
          .mode = prim, .index_bounds_valid = true,
          .index_size = (uint16_t)index_size,
-         .primitive_restart = index_size != 0,
+         .primitive_restart = index_size != 0 && draw->primitive_restart_mode != 1,
          .restart_index = index_size == 2 ? 0xffffu : 0xffffffffu,
          .min_index = min_index, .max_index = max_index,
          .instance_count = instances,
@@ -735,51 +849,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * sample counts (util_blitter's resolve path), and a pass would need a framebuffer, a
     * viewport and a shader to do what one copy does.
     */
-   if (draw->resolve) {
-      for (unsigned i = 0; i < draw->color_count; i++) {
-         struct rwa_texture *into = draw->resolve[i];
-
-         if (!into || !draw->color[i])
-            continue;
-         struct pipe_resource *from = draw->color[i]->res;
-         /* CoreAnimation names a resolve texture on passes whose attachment is NOT
-          * multisampled -- measured: 354 times in one 420 s run, all of them with
-          * storeAction 2 on a one-sample target. The driver draws those straight into
-          * the resolve texture and does not pass it here; the rest (a pass that loads,
-          * storeAction 4, another pixel format) is skipped rather than refused. */
-         if (from->nr_samples <= 1)
-            continue;
-         if (into->first_level != 0) {
-            say(why, why_size, "the resolve texture of colour attachment %u is a view from "
-                               "level %u, and a resolve here writes level 0", i,
-                into->first_level);
-            rc = -1;
-            goto unbind;
-         }
-         if (into->res->nr_samples > 1 || into->res->width0 != from->width0 ||
-             into->res->height0 != from->height0 ||
-             into->res->format != from->format) {
-            say(why, why_size, "the resolve texture of colour attachment %u is %ux%u of "
-                               "format %u with %u samples, and the attachment is %ux%u "
-                               "of format %u with %u", i, into->res->width0,
-                into->res->height0, into->res->format, into->res->nr_samples,
-                from->width0, from->height0, from->format, from->nr_samples);
-            rc = -1;
-            goto unbind;
-         }
-         texture_written(into);
-         pipe->blit(pipe, &(struct pipe_blit_info){
-            .src = { .resource = from, .level = 0, .format = from->format,
-                     .box = { .x = 0, .y = 0, .z = 0, .width = (int)from->width0,
-                              .height = (int)from->height0, .depth = 1 } },
-            .dst = { .resource = into->res, .level = 0, .format = into->res->format,
-                     .box = { .x = 0, .y = 0, .z = 0, .width = (int)into->res->width0,
-                              .height = (int)into->res->height0, .depth = 1 } },
-            .mask = PIPE_MASK_RGBA,
-            .filter = PIPE_TEX_FILTER_NEAREST,
-         });
-      }
-   }
+   rc = resolve_color_attachments(pipe, draw, why, why_size);
+   if (rc != 0) goto unbind;
    draw_phase_add(5, mark);
 
    /* NOT waited for here.

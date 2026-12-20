@@ -459,6 +459,9 @@ run_draw_argbuf(const char *setpath, const char *directpath)
                       &directsize))
       return 1;
 
+   /* The exact linear-filter weights below are softpipe's; llvmpipe rounds this
+    * coordinate to the texel in its own sampler implementation. */
+   setenv("GALLIUM_DRIVER", "softpipe", 1);
    setenv("RWA_SOFTWARE", "1", 0);
    char why[WHY] = "";
    struct rwa_device *device = rwa_device_open(why, sizeof(why));

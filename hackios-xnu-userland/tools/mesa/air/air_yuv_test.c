@@ -146,7 +146,7 @@ int main(int argc, char **argv) {
    nir_shader *fs = nir_shader_clone(NULL, render->fragment_nir);
    struct rwa_yuv_key fragment_key = {.mask = 1, .uv_slot = {1}};
    CHECK(lower_yuv(fs, &fragment_key, why, sizeof why));
-   finalize_for_gallium(fs, d->screen);
+   finalize_for_gallium(fs, d->screen, d->software);
    /* IR3 uses this mask to size the fragment texture descriptors. */
    CHECK(BITSET_LAST_BIT(fs->info.textures_used) == 2);
    unsigned fragment_planes = 0;

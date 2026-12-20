@@ -363,9 +363,10 @@ lower_half_for_backend(nir_shader *nir, struct rwa_device *device,
 }
 
 /* What a Gallium driver expects of a shader it is handed: NIR's own system values
- * lowered to the hardware's, and I/O as intrinsics rather than variables. This is
- * air_run.c's finalize_for_gallium, and the same three passes are in
- * tools/mesa/air-ir3.patch; a fourth copy would be the point at which they should
+ * lowered to the hardware's, and I/O in the form that driver consumes. This began as
+ * air_run.c's finalize_for_gallium; the ir3 patch keeps the unconditional intrinsic
+ * form because it serves ir3, while this library also serves llvmpipe and chooses by
+ * the rasterizer below. A fourth copy would still be the point at which these should
  * become one function of the frontend.
  */
 static unsigned
@@ -375,7 +376,7 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
 }
 
 static void
-finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool software)
 {
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
     * variable, because that is the one form both of the drivers behind this library can
@@ -386,14 +387,22 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
     * variable becomes an input varying here -- and then needs a driver_location, which
     * nothing else would give it.
     */
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && !screen->caps.fs_position_is_sysval) {
-      static const struct nir_lower_sysvals_to_varyings_options pos_opts = {
-         .frag_coord = true,
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      const struct nir_lower_sysvals_to_varyings_options input_opts = {
+         .frag_coord = !screen->caps.fs_position_is_sysval,
+         /* ir3 does not consume SYSTEM_VALUE_POINT_COORD. It consumes
+          * VARYING_SLOT_PNTC instead and replaces its x/y with the hardware's
+          * point-sprite coordinates while emitting the interpolation state.
+          */
+         .point_coord = !screen->caps.fs_point_is_sysval,
       };
-      if (nir_lower_sysvals_to_varyings(nir, &pos_opts)) {
-         nir_foreach_shader_in_variable(var, nir)
-            if (var->data.location == VARYING_SLOT_POS)
+      if ((input_opts.frag_coord || input_opts.point_coord) &&
+          nir_lower_sysvals_to_varyings(nir, &input_opts)) {
+         nir_foreach_shader_in_variable(var, nir) {
+            if (var->data.location == VARYING_SLOT_POS ||
+                var->data.location == VARYING_SLOT_PNTC)
                var->data.driver_location = nir->num_inputs++;
+         }
       }
    }
    NIR_PASS(_, nir, nir_lower_system_values);
@@ -418,21 +427,23 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
    static const nir_lower_compute_system_values_options cs_options = { 0 };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_options);
    /*
-    * nir_lower_io_use_interpolated_input_intrinsics, and WITHOUT it every varying this
-    * library drew was FLAT on the Adreno while softpipe interpolated it -- the mistake
-    * that looked like a vertically flipped picture for three boots (docs/metal.md 10.26,
-    * 10.32). Mesa's own comment on the flag says why: without it nir_lower_io "generates
-    * regular load_input intrinsics and interpolation information must be inferred from
-    * the list of input nir_variables", and the two consumers infer it from different
-    * places. nir_to_tgsi reads each FS input's variable (INTERP_MODE_SMOOTH, as the
-    * frontend sets it); ir3's setup_input does `so->inputs[n].flat = !coord` and builds
-    * `coord` only for load_interpolated_input, so a plain load_input is flat.
+    * ir3 needs nir_lower_io_use_interpolated_input_intrinsics. Without it every varying
+    * this library drew was FLAT on the Adreno while softpipe interpolated it -- the
+    * mistake that looked like a vertically flipped picture for three boots
+    * (docs/metal.md 10.26, 10.32). Mesa's own comment on the flag says why: without it
+    * nir_lower_io "generates regular load_input intrinsics and interpolation information
+    * must be inferred from the list of input nir_variables", and ir3's setup_input does
+    * `so->inputs[n].flat = !coord` and builds `coord` only for load_interpolated_input.
     *
-    * Nothing caught it because the only draws whose varying VARIES are Apple's
-    * texturedVertex2D/3D feeding texturedFragment*: the generated vertex stage hands
-    * every vertex the same texture coordinate (RWA_TEX_* below), and over a constant
-    * flat and smooth are the same number.
+    * The software rasterizers need the opposite. llvmpipe interpolates outside the
+    * fragment shader and derives each coefficient's usage mask from the input variables;
+    * after nir_lower_io, nir_tgsi_scan_shader has only the intrinsic and leaves that mask
+    * empty, so the shader reads an uninterpolated input. softpipe's nir_to_tgsi likewise
+    * reads interpolation from the variable. Nothing caught the distinction earlier
+    * because softpipe accepts both forms and llvmpipe only became necessary with the
+    * multisample resolve test, which softpipe cannot run.
     */
-   NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
-            type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
+   if (!software)
+      NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+               type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
 }

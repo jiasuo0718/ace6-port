@@ -74,8 +74,8 @@ type_name(int32_t type)
 		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
 		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
-		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
-		{ 564, "EVENT_FILTER" },
+		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 115, "POWER_DEBUG_INFO" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 423, "COUNTRY_BAND_SUPPORT" }, { 482, "INTERFACE_SETTING" }, { 564, "EVENT_FILTER" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -1063,14 +1063,16 @@ annibale_apple80211_event(enum annibale_sta_event event, int status)
 /*
  * How often each kind of request came and how it fared: said when the run ends, because the
  * lines said along the way can be lost with the middle of a long log.
+ * Reserve the first entry for ASSOCIATE so a late join still counts when the table is full.
+ * A zero count means no main-interface set 20 reached note(), even if the station rejoined on its own.
  */
 static struct {
 	int32_t type;
 	bool set;
 	unsigned times, answered;
 	int last_error;
-} kinds[96];
-static unsigned kind_count;
+} kinds[1 + 96] = { { .type = 20, .set = true } };
+static unsigned kind_count = 1;
 
 static void
 note(const struct apple80211req *request, bool is_set, int error)

@@ -14,14 +14,23 @@
  * caller's own struct is still in hand.
  */
 
-/* The state it was built from is not kept, as a sampler's is not: a refusal about a
- * depth/stencil state happens while it is being created, where the caller's struct is
- * still in hand, and what Metal asks of the state object afterwards (-readsDepth and
- * its three neighbours) is answered by the driver from the descriptor it still holds.
+/* The state it was built from is kept beside the compiled object because Metal splits
+ * alpha test differently: depth/stencil belongs to this shareable object, while the
+ * pipeline supplies alpha-test enable/function and the encoder supplies the reference.
+ * Merging those pieces per draw needs the original depth/stencil fields. `serial` is a
+ * cache identity only; it is never dereferenced and stays valid after the object is gone.
  */
 struct rwa_depth_stencil {
    struct rwa_device *device;
+   uint64_t serial;
+   struct pipe_depth_stencil_alpha_state state;
+   struct pipe_depth_stencil_alpha_state state_no_write;
    void *cso;
+   /* The same state with every depth and stencil write bit masked off. Metal's private
+    * depthStencilWriteDisabled is pipeline state while this object is shareable, so the
+    * no-write form has to exist beside the normal one rather than replace it.
+    */
+   void *cso_no_write;
 };
 
 /* MTLCompareFunction, spelled out so a refusal names what the caller passed. */
@@ -193,11 +202,26 @@ rwa_depth_stencil_create(struct rwa_device *device,
       return NULL;
    }
    ds->device = device;
+   static uint64_t next_serial;
+   ds->serial = ++next_serial;
+   ds->state = dsa;
    ds->cso = device->pipe->create_depth_stencil_alpha_state(device->pipe, &dsa);
-   if (!ds->cso) {
+
+   struct pipe_depth_stencil_alpha_state dsa_no_write = dsa;
+   dsa_no_write.depth_writemask = 0;
+   dsa_no_write.stencil[0].writemask = 0;
+   dsa_no_write.stencil[1].writemask = 0;
+   ds->state_no_write = dsa_no_write;
+   ds->cso_no_write = device->pipe->create_depth_stencil_alpha_state(device->pipe,
+                                                                   &dsa_no_write);
+   if (!ds->cso || !ds->cso_no_write) {
       say(why, why_size, "%s would not make a depth/stencil state of %s%s",
           rwa_device_name(device), compare_function_name(state->depth_compare_function),
           state->depth_write_enabled ? " writing depth" : " not writing depth");
+      if (ds->cso)
+         device->pipe->delete_depth_stencil_alpha_state(device->pipe, ds->cso);
+      if (ds->cso_no_write)
+         device->pipe->delete_depth_stencil_alpha_state(device->pipe, ds->cso_no_write);
       free(ds);
       return NULL;
    }
@@ -220,5 +244,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
    state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
    state_forget(state->device);
    state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
+   state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe,
+                                                        state->cso_no_write);
    free(state);
 }

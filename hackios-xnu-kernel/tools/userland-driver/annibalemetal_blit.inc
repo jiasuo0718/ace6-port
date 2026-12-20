@@ -20,11 +20,17 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 		snprintf(why, why_size, "AIR library lacks RGB2P render-pass support");
 		return -1;
 	}
+	if (work->copyKind == RW_COPY_ROTATION_LOAD || work->copyKind == RW_COPY_ROTATION_STORE) {
+		AnnibaleMetalTexture *texture = work->textures[0];
+		return mesa.texture_rotate([texture mesaTexture], [texture annibaleRotationStorage],
+		    work->copyKind == RW_COPY_ROTATION_LOAD, why, why_size);
+	}
 	if (work->copyKind == RW_COPY_CLEAR) {
-		struct rwa_texture *color[8] = { 0 };
+		struct rwa_texture *color[8] = { 0 }, *resolve[8] = { 0 };
 		id owner = work->depth;
 		for (unsigned i = 0; i < work->colorCount; i++) {
 			color[i] = [work->color[i] mesaTexture];
+			resolve[i] = [work->resolve[i] mesaTexture];
 			if (work->color[i]) owner = work->color[i];
 		}
 		struct rwa_texture *depth = [work->depth mesaTexture];
@@ -32,11 +38,12 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 			snprintf(why, why_size, "clear depth attachment is not an AIR texture");
 			return -1;
 		}
-		struct rwa_draw pass = { .color = color, .color_count = work->colorCount,
+		struct rwa_draw pass = { .color = color, .color_count = work->colorCount, .resolve = resolve,
 			.clear_color = work->clears ? &work->clearColor[0][0] : NULL,
 			.discard = work->discards, .depth = depth,
 			.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
-			.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL };
+			.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
+			.resolve_yinvert_mask = work->resolveYInvertMask };
 		if (mesa.render_clear)
 			return mesa.render_clear([[owner device] mesaDevice], &pass, why, why_size);
 		snprintf(why, why_size, "AIR library lacks render-pass clear support");
@@ -232,6 +239,9 @@ protocol_declares(const char *name, SEL selector, struct objc_method_description
       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
      destinationOrigin:(MTLOrigin)origin options:(NSUInteger)options
 {
+	/* MTLBlitOptionRowLinearPVRTC needs nothing here: a non-zero sourceBytesPerRow reaches
+	 * rwa_texture_write as rows of blocks, which is how an Apple GPU reads a PVRTC copy from a
+	 * buffer with or without the option. */
 	(void)options;
 	[self copyFromBuffer:source sourceOffset:sourceOffset sourceBytesPerRow:bytesPerRow
 	 sourceBytesPerImage:bytesPerImage sourceSize:size toTexture:destination
@@ -344,6 +354,34 @@ protocol_declares(const char *name, SEL selector, struct objc_method_description
 	[work release];
 }
 
+/* Texture contents live in one layout in memory the GPU and the CPU read alike, so there is
+ * no migration for these four to record: the access-optimization they exist to arrange is
+ * already the only state a texture here has. They must still be implemented, because
+ * _MTLCommandEncoder answers them with a raise of doesNotRecognizeSelector, and a raise the
+ * superclass implementation performs never reaches methodSignatureForSelector below -- the
+ * object aborts where a protocol-declared gap would only log. smoba (Unity) sends
+ * -optimizeContentsForGPUAccess: while it uploads its first textures, two seconds into
+ * launch, and died of exactly that on 2026-12-08. */
+- (void)optimizeContentsForGPUAccess:(id)texture
+{
+	(void)texture;
+}
+
+- (void)optimizeContentsForGPUAccess:(id)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+	(void)texture; (void)slice; (void)level;
+}
+
+- (void)optimizeContentsForCPUAccess:(id)texture
+{
+	(void)texture;
+}
+
+- (void)optimizeContentsForCPUAccess:(id)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+	(void)texture; (void)slice; (void)level;
+}
+
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector
 {
 	NSMethodSignature *signature = [super methodSignatureForSelector:selector];
@@ -387,11 +425,7 @@ rw_record_resolve_blits(AnnibaleMetalCommandBuffer *cb, unsigned colorCount, id 
 {
 	for (unsigned i = 0; i < colorCount && i < 8; i++) {
 		id from = color[i], to = resolveTo[i];
-		if (from == nil || to == nil) {
-			[resolveTo[i] release];
-			resolveTo[i] = nil;
-			continue;
-		}
+		if (from == nil || to == nil) continue;
 		AnnibaleMetalWork *w = [[AnnibaleMetalWork alloc] init];
 		unsigned fw = (unsigned)MAX([(id<MTLTexture>)from width], 1ul);
 		unsigned fh = (unsigned)MAX([(id<MTLTexture>)from height], 1ul);
@@ -412,7 +446,5 @@ rw_record_resolve_blits(AnnibaleMetalCommandBuffer *cb, unsigned colorCount, id 
 		w->copySize[2] = 1;
 		[cb recordWork:w];
 		[w release];
-		[resolveTo[i] release];
-		resolveTo[i] = nil;
 	}
 }
