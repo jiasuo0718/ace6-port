@@ -7,7 +7,7 @@ on:
         description: 'jobs to run'
         default: all
         type: choice
-        options: [all, kernel, userland, air]
+        options: [all, kernel, userland, air, input26]
 
 concurrency:
   group: build-ace6-${{ inputs.only || 'all' }}
@@ -85,6 +85,35 @@ jobs:
           path: |
             out/ace6/mac-build/k90-board-kernel-*/mach.k90-board.bin
             out/ace6/mac-build/k90-board-kernel-*/review.json
+          if-no-files-found: error
+
+  input26:
+    if: ${{ inputs.only == 'all' || inputs.only == 'input26' }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build patched input26-service
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, 'tools/ace6/mac/local')
+          import patch_md1_align
+          work = Path('out/ace6/mac-build/input26')
+          work.mkdir(parents=True, exist_ok=True)
+          data = patch_md1_align.build_patched_input26(work)
+          print('input26 bytes', len(data))
+          PY
+          shasum -a 256 out/ace6/mac-build/input26/input26-service
+          xcrun lipo -archs out/ace6/mac-build/input26/input26-service
+          codesign -dv out/ace6/mac-build/input26/input26-service 2>&1 | head -5
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ace6-input26
+          path: out/ace6/mac-build/input26/input26-service
           if-no-files-found: error
 
   # G41 fix, driver side: libannibalemetal.dylib + AnnibaleMetal.bundle, same command tools/k90auto/package.py

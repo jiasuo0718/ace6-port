@@ -672,8 +672,13 @@ input_run(void)
         say("input26: cannot create HID client\n");
         return 1;
     }
-    dispatch_queue_t queue = dispatch_queue_create("annibale.input", NULL);
-    if (!queue) {
+    dispatch_queue_attr_t hid_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+        QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_queue_t queue = dispatch_queue_create("annibale.input.hid", hid_attr);
+    dispatch_queue_t sensor_queue = dispatch_queue_create("annibale.input.sensors", DISPATCH_QUEUE_SERIAL);
+    if (!queue || !sensor_queue) {
+        if (queue) dispatch_release(queue);
+        if (sensor_queue) dispatch_release(sensor_queue);
         CFRelease(client);
         return 1;
     }
@@ -681,6 +686,7 @@ input_run(void)
     screen = make_service(client, "Annibale touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
     if (!screen) {
         IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, queue);
+        dispatch_release(sensor_queue);
         dispatch_release(queue);
         CFRelease(client);
         return 1;
@@ -688,12 +694,13 @@ input_run(void)
     buttons = make_service(client, "Annibale buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
     if (!buttons) {
         IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, queue);
+        dispatch_release(sensor_queue);
         dispatch_release(queue);
         CFRelease(client);
         return 1;
     }
     prox_service = make_service_ext(client, "Annibale proximity sensor", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);
-    start_sensors_poller(queue, client, prox_service);
+    start_sensors_poller(sensor_queue, client, prox_service);
     say("input26: services registered (prox=%p, ALS pending a real source); reading %s\n", (void *)prox_service, ANNIBALE_TOUCH_DEVICE);
     device = open(ANNIBALE_TOUCH_DEVICE, O_RDONLY);
     if (device < 0) {
