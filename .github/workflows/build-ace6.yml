@@ -10,7 +10,7 @@ on:
         options: [all, kernel, userland, air]
 
 concurrency:
-  group: build-ace6
+  group: build-ace6-${{ inputs.only || 'all' }}
   cancel-in-progress: false
 
 jobs:
