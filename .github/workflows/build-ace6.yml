@@ -7,7 +7,7 @@ on:
         description: 'jobs to run'
         default: all
         type: choice
-        options: [all, kernel, userland, air, input26]
+        options: [all, kernel, userland, air, input26, g45]
 
 concurrency:
   group: build-ace6-${{ inputs.only || 'all' }}
@@ -238,4 +238,38 @@ jobs:
           path: |
             hackios-xnu-kernel/out/ios26-resume/bbmetal-device/libannibaleair.dylib
             hackios-xnu-kernel/out/ios26-resume/mesa-arm64e/air-build-record.json
+          if-no-files-found: error
+
+  g45-userland:
+    if: ${{ inputs.only == 'all' || inputs.only == 'g45' }}
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build G45 userland binaries and dylibs
+        run: |
+          cd hackios-xnu-userland/userland
+          python3 compile_targets.py --force \
+            --target input26-service --target orientd --target bluetool \
+            --target libannibale-sb26.dylib --target libannibale-sbmetal-experiment.dylib \
+            --target libannibale-media.dylib --target libannibale-vt.dylib
+
+      - name: Verify outputs
+        run: |
+          cd hackios-xnu-userland/userland/obj
+          ls -la input26-service orientd bluetool libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib
+          shasum -a 256 input26-service orientd bluetool libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ace6-g45-userland
+          path: |
+            hackios-xnu-userland/userland/obj/input26-service
+            hackios-xnu-userland/userland/obj/orientd
+            hackios-xnu-userland/userland/obj/bluetool
+            hackios-xnu-userland/userland/obj/libannibale-sb26.dylib
+            hackios-xnu-userland/userland/obj/libannibale-sbmetal-experiment.dylib
+            hackios-xnu-userland/userland/obj/libannibale-media.dylib
+            hackios-xnu-userland/userland/obj/libannibale-vt.dylib
           if-no-files-found: error

@@ -76,8 +76,10 @@ TARGETS = [
         "flags": ["-O1", "-fno-objc-arc", "-Wno-four-char-constants", "-framework", "CoreFoundation", "-framework", "IOSurface", "-framework", "IOKit"],
     },
     {"name": "anntouch", "type": "exe", "sources": ["src/apps/anntouch.c"], "flags": ["-O1"]},
+    {"name": "orientd", "type": "exe", "sources": ["src/apps/orientd.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {"name": "annsh", "type": "exe", "sources": ["src/apps/annsh.c"], "flags": ["-O1"]},
     {"name": "annsig", "type": "exe", "sources": ["src/apps/annsig.m"], "flags": ["-O1"]},
+    {"name": "bluetool", "type": "exe", "sources": ["src/services/bluetool.c"], "flags": ["-O1", "-fblocks", "-framework", "Foundation", "-framework", "CoreFoundation"]},
     {"name": "framewatch", "type": "exe", "sources": ["src/apps/framewatch.m"], "flags": ["-O1"]},
     {"name": "lsprobe", "type": "exe", "sources": ["src/apps/lsprobe.m"], "flags": ["-O1", "-framework", "Foundation"]},
     {
@@ -231,8 +233,8 @@ TARGETS = [
         "name": "libannibale-vt.dylib",
         "type": "dylib",
         "install_name": "/annibale/lib/libannibale-vt.dylib",
-        "sources": ["src/inject/videotoolbox_iris.c"],
-        "flags": ["-Os", "-Wno-four-char-constants", "-framework", "CoreFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox", "-framework", "IOSurface"],
+        "sources": ["src/inject/videotoolbox_iris.c", "src/inject/videotoolbox_avc.mm", "src/inject/videotoolbox_replaykit.mm"],
+        "flags": ["-Os", "-fno-objc-arc", "-DANNIBALE_AVC", "-Wno-four-char-constants", "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "CoreGraphics", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox", "-framework", "IOSurface"],
     },
     {
         "name": "video_decode_test",
@@ -602,6 +604,7 @@ def main():
     parser.add_argument("--drv-dir", type=Path, default=DEFAULT_DRV, help="Path to userland-driver directory.")
     parser.add_argument("--force", action="store_true", help="Force recompilation of all targets.")
     parser.add_argument("--minimal", action="store_true", help="Only build core system shims and input service (3 targets for V=26).")
+    parser.add_argument("--target", action="append", default=[], help="Build only this target (repeatable).")
     parser.add_argument("-j", "--jobs", type=int, default=min(32, os.cpu_count() or 4), help="Number of worker threads.")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output.")
     args = parser.parse_args()
@@ -635,6 +638,12 @@ def main():
         drv_dir = args.drv_dir
 
     target_list = TARGETS
+    if args.target:
+        wanted = set(args.target)
+        target_list = [t for t in TARGETS if t["name"] in wanted]
+        missing = wanted - {t["name"] for t in target_list}
+        if missing:
+            raise SystemExit("compile_targets.py: unknown target(s): " + ", ".join(sorted(missing)))
     if args.minimal:
         core_names = {"input26-service", "libannibale-sb26.dylib", "libannibale-sbmetal-experiment.dylib"}
         target_list = [t for t in TARGETS if t["name"] in core_names]

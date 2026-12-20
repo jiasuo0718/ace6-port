@@ -72,6 +72,7 @@ struct iris_decode_frame {
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 
 /* VT passes a borrowed context handle and a pointer-sized integer frame token.
  * Neither has a CF object header; return each frame token unchanged to VT.
@@ -131,6 +132,8 @@ iris_sys_ioctl(int fd, unsigned long cmd, void *arg)
 #define IRIS_VT_PENDING_MAX             32u
 #define IRIS_VT_PARAM_CAP               16384u
 #define IRIS_VT_BITSTREAM_CAP           (4u * 1024u * 1024u)
+/* iris_hfi_decode_frame leaves 512 bytes in the input DMA allocation. */
+#define IRIS_VT_HFI_INPUT_LIMIT         (IRIS_VT_BITSTREAM_CAP - 512u)
 
 struct iris_cm_base_class {
 	size_t version;
@@ -215,11 +218,13 @@ iris_append_annexb_nal(uint8_t *dst, size_t cap, size_t *io_len, const uint8_t *
 		return false;
 	}
 	size_t off = *io_len;
-	dst[off + 0] = 0x00;
-	dst[off + 1] = 0x00;
-	dst[off + 2] = 0x00;
-	dst[off + 3] = 0x01;
-	memcpy(dst + off + 4u, nal, nal_len);
+	if (dst != NULL) {
+		dst[off + 0] = 0x00;
+		dst[off + 1] = 0x00;
+		dst[off + 2] = 0x00;
+		dst[off + 3] = 0x01;
+		memcpy(dst + off + 4u, nal, nal_len);
+	}
 	*io_len = off + 4u + nal_len;
 	return true;
 }
@@ -304,6 +309,7 @@ iris_parse_hvcc(const uint8_t *data, size_t len, uint8_t *out_nal_len_size,
 	return true;
 }
 
+/* A NULL destination measures the converted sample, using the same NAL boundaries and limit. */
 static bool
 iris_convert_sample_to_annexb(const uint8_t *src, size_t src_len, uint8_t nal_len_size,
     const uint8_t *prefix, size_t prefix_len, uint8_t *dst, size_t dst_cap, size_t *out_len)
@@ -316,7 +322,9 @@ iris_convert_sample_to_annexb(const uint8_t *src, size_t src_len, uint8_t nal_le
 	}
 	size_t w = 0;
 	if (prefix != NULL && prefix_len > 0) {
-		memcpy(dst, prefix, prefix_len);
+		if (dst != NULL) {
+			memcpy(dst, prefix, prefix_len);
+		}
 		w = prefix_len;
 	}
 	size_t off = 0;
@@ -790,7 +798,7 @@ iris_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref, CMSampleBuff
 	}
 	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample_buf);
 	size_t sample_len = block != NULL ? CMBlockBufferGetDataLength(block) : 0;
-	if (block == NULL || sample_len == 0 || sample_len > IRIS_VT_BITSTREAM_CAP - IRIS_VT_PARAM_CAP) {
+	if (block == NULL || sample_len == 0 || sample_len > IRIS_VT_BITSTREAM_CAP) {
 		status = kVTVideoDecoderBadDataErr;
 		goto failed;
 	}
@@ -801,21 +809,6 @@ iris_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref, CMSampleBuff
 	if (dec->next_tag == 0) {
 		iris_plugin_log("iris_vt[%d]: decode session_id=%u frame_token=%p bytes=%zu\n",
 		    getpid(), dec->session_id, frame_ref, sample_len);
-	}
-
-	size_t needed = sample_len + dec->param_annexb_len + 1024u;
-	if (needed > dec->annexb_cap) {
-		if (needed > IRIS_VT_BITSTREAM_CAP) {
-			status = kVTVideoDecoderBadDataErr;
-			goto failed;
-		}
-		uint8_t *grown = (uint8_t *)realloc(dec->annexb_buf, needed);
-		if (grown == NULL) {
-			status = memFullErr;
-			goto failed;
-		}
-		dec->annexb_buf = grown;
-		dec->annexb_cap = needed;
 	}
 
 	char *contig_ptr = NULL;
@@ -840,10 +833,28 @@ iris_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref, CMSampleBuff
 	}
 
 	bool prepend = !dec->sent_params || iris_sample_is_sync(sample_buf);
+	size_t prefix_len = prepend ? dec->param_annexb_len : 0;
+	size_t needed = sample_len + prefix_len;
+	if (needed > IRIS_VT_HFI_INPUT_LIMIT || (dec->nal_len_size != 4u &&
+	    !iris_convert_sample_to_annexb(raw_src, sample_len, dec->nal_len_size,
+	    dec->param_annexb, prefix_len, NULL, IRIS_VT_HFI_INPUT_LIMIT, &needed))) {
+		free(heap_copy);
+		status = kVTVideoDecoderBadDataErr;
+		goto failed;
+	}
+	if (needed > dec->annexb_cap) {
+		uint8_t *grown = (uint8_t *)realloc(dec->annexb_buf, needed);
+		if (grown == NULL) {
+			free(heap_copy);
+			status = memFullErr;
+			goto failed;
+		}
+		dec->annexb_buf = grown;
+		dec->annexb_cap = needed;
+	}
 	size_t annexb_len = 0;
 	bool conv_ok = iris_convert_sample_to_annexb(raw_src, sample_len, dec->nal_len_size,
-	    prepend ? dec->param_annexb : NULL, prepend ? dec->param_annexb_len : 0,
-	    dec->annexb_buf, dec->annexb_cap, &annexb_len);
+	    dec->param_annexb, prefix_len, dec->annexb_buf, dec->annexb_cap, &annexb_len);
 	free(heap_copy);
 	if (!conv_ok) {
 		status = kVTVideoDecoderBadDataErr;
@@ -1062,10 +1073,26 @@ register_iris_videotoolbox_decoders(void)
 }
 
 #ifndef IRIS_VT_HOST_TEST
+#include "vcphevc_register.inc"
+
+#ifdef ANNIBALE_AVC
+extern OSStatus annibale_register_avc(bool mirroring);
+#endif
+
 __attribute__((constructor))
 static void
 iris_plugin_init(void)
 {
+#ifdef ANNIBALE_AVC
+	bool mirroring = !strcmp(getprogname(), "airplayd");
+	iris_plugin_log("iris_vt: AVC registration status %d\n", (int)annibale_register_avc(mirroring));
+	if (mirroring) return;
+#endif
 	register_iris_videotoolbox_decoders();
+	const char *missing = NULL;
+	int st = annibale_register_vcphevc_encoder(&missing);
+	if (missing == NULL) {
+		iris_plugin_log("iris_vt: registered VCPHEVC software encoder for 'hvc1' (%d)\n", st);
+	}
 }
 #endif

@@ -159,12 +159,12 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         'datamigrator', 'backupd', 'thermalmonitord', 'keybagd', 'nfcd', 'biometrickitd', 'pearld',
         'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil', 'ReportCrash',
         'lockdown', 'audio', 'jetsamproperties',
-        'purplebuddy', 'restore', 'usb', 'accessoryd',
+        'purplebuddy', 'restore', 'usb', 'dockaccessoryd',
         'mobileassetd', 'bird',
         # these start, crash and are asked for again, over and over. (aggregated, which was among them, is where
         # iOS 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
         # waits for; it now runs through a session.)
-        'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced',
+        'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd',
         'nearbyd',
         # fairplayd.H2 requires FairPlayIOKit (absent here) and exits(0) immediately while launchd keeps
         # com.apple.fairplayd.versioned / HostSpecialPort 17 receive rights alive, hanging locationd SAPInit
@@ -184,6 +184,7 @@ assert not any(word in 'com.apple.geod' for word in DENY), "geod must not be in 
 assert not any(word in 'com.apple.fairplaydeviceidentityd' for word in DENY), "fairplaydeviceidentityd must not be in DENY"
 assert not any(word in 'com.apple.nsurlsessiond' for word in DENY), "nsurlsessiond must not be in DENY"
 assert not any(word in 'com.apple.akd' for word in DENY), "akd must not be in DENY"
+assert not any(word in 'com.apple.avconferenced' for word in DENY), "avconferenced must not be in DENY"
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
@@ -331,6 +332,16 @@ for label in labels:
     if label == 'com.apple.timed':
         job['RunAtLoad'] = True
         job['KeepAlive'] = {'SuccessfulExit': False}
+    if label == 'com.apple.mobile.lockdown':
+        # Preferences uses the Unix socket. Without both inherited IP sockets
+        # 23G90 lockdownd creates its own wildcard listeners.
+        sockets = job['Sockets']
+        if set(sockets) != {'MyUnixSocket', 'MyIPv4Socket', 'MyIPv6Socket'}:
+            raise ValueError('unexpected lockdownd socket layout')
+        sockets['MyIPv4Socket']['SockNodeName'] = '127.0.0.1'
+        sockets['MyIPv6Socket']['SockNodeName'] = '::1'
+        for key in ('RemoteServices', 'LaunchEvents', 'RunAtLoad'):
+            job.pop(key, None)
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
     program = job.get('Program') or job['ProgramArguments'][0]
@@ -360,6 +371,19 @@ if rest:
         retained = {}
         if events.get('com.apple.xpc.activity'):
             retained['com.apple.xpc.activity'] = events['com.apple.xpc.activity']
+        # On 23G90 accessoryd owns the iAP2 transport. Leave USB and NFC
+        # matching off while preserving the stock wireless CarPlay triggers.
+        if label == 'com.apple.accessoryd' and 'com.apple.accessoryd.btServiceMatching' in events:
+            retained['com.apple.accessoryd.btServiceMatching'] = events['com.apple.accessoryd.btServiceMatching']
+        if label == 'com.apple.carkitd':
+            connections = events.get('com.apple.bluetooth.connections', {})
+            if 'CarPlay' in connections:
+                retained['com.apple.bluetooth.connections'] = {'CarPlay': connections['CarPlay']}
+        if label in ('com.apple.carkitd', 'com.apple.caraccessoryd'):
+            notifications = events.get('com.apple.notifyd.matching', {})
+            attached = 'com.apple.carkit.carplay-attached'
+            if attached in notifications:
+                retained['com.apple.notifyd.matching'] = {attached: notifications[attached]}
         # nsurlsessiond uses this event to wake weatherd for its background sessions.
         if label == 'com.apple.weatherd' and events.get('com.apple.nsurlsessiond-events'):
             retained['com.apple.nsurlsessiond-events'] = events['com.apple.nsurlsessiond-events']

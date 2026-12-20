@@ -254,11 +254,27 @@ static void load_baseline(const char *path)
     if (baseline_handle) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,45*NSEC_PER_SEC),dispatch_get_main_queue(),^{ log_geometry(); });
 }
 #include "sb_metal_registration_sequence.inc"
+/* Older data volumes seeded zero, which prevents MediaToolbox from starting
+   the virtual framebuffer service. It caches the count on first display open. */
+static void restore_wireless_displays(CFStringRef domain)
+{
+    CFStringRef key = CFSTR("wirelessdisplay_max_count");
+    CFTypeRef value = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (!value) return;
+    if (CFGetTypeID(value) == CFNumberGetTypeID() && CFEqual(value, (CFNumberRef)@0)) {
+        CFPreferencesSetValue(key, NULL, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        if (!CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost))
+            fprintf(stderr, "sbmetal26: could not persist wireless display preference migration\n");
+    }
+    CFRelease(value);
+}
 __attribute__((constructor)) static void install(void)
 {
     @autoreleasepool {
         NSDictionary *version=[NSDictionary dictionaryWithContentsOfFile:@"/System/Library/CoreServices/SystemVersion.plist"];
         id build=version[@"ProductBuildVersion"];
+        if (!strcmp(getprogname(), "backboardd") && [build isEqual:@"23G90"])
+            restore_wireless_displays(CFSTR("com.apple.coremedia"));
         run_sequence(getprogname(),[build isKindOfClass:[NSString class]]?[build UTF8String]:NULL,getenv("ANNIBALE_SB_METAL"));
         /* On the main queue as inject_sb.c does it: past UIApplication startup, so the observers
          * are added to the run loop that is about to serve frames rather than to a startup one. */

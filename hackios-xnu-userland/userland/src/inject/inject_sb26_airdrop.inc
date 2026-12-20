@@ -1,18 +1,9 @@
-/*
- * inject_sb26_airdrop.inc: AirDrop mutex hang elimination and Screen Mirroring
- * asynchronous route discovery.
- * Pure C99 implementation using ObjC runtime primitives.
- */
+/* Guard AirDrop initialization while awdl0 is unavailable. */
 
-#include <CoreFoundation/CoreFoundation.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <net/if.h>
-#include <dispatch/dispatch.h>
 #include <stdio.h>
-#include <string.h>
-
-/* --- AirDrop Hook Implementation --- */
 
 static id (*orig_airdrop_init)(id self, SEL cmd);
 
@@ -137,6 +128,12 @@ install_airdrop_hooks(Class cls)
         orig_airdrop_init = (id (*)(id, SEL))method_getImplementation(m_init);
         method_setImplementation(m_init, (IMP)sb26_airdrop_init);
     }
+    /* The interface can appear after SpringBoard loads Sharing. Keep the
+     * early init guard, but let sharingd own visibility on AWDL boots. */
+    if (sb26_boot_arg_present("wifi_awdl=1")) {
+        airdrop_done = 1;
+        return;
+    }
     Method m_avail = class_getInstanceMethod(cls, sel_registerName("isAirDropAvailable"));
     if (m_avail) {
         method_setImplementation(m_avail, (IMP)sb26_airdrop_is_available);
@@ -156,165 +153,4 @@ install_airdrop_hooks(Class cls)
 
     airdrop_done = 1;
     fprintf(stderr, "sb26: SFAirDropDiscoveryController offline interception installed\n");
-}
-
-/* --- Screen Mirroring Asynchronous Discovery Implementation --- */
-
-static id cached_output_devices = NULL;
-static dispatch_once_t cached_dev_once;
-static id (*orig_mru_available_devices)(id self, SEL cmd);
-static id (*orig_av_available_devices)(id self, SEL cmd);
-static void (*orig_mru_start_discovery)(id self, SEL cmd);
-
-static void
-sb26_update_cached_devices(void)
-{
-    dispatch_once(&cached_dev_once, ^{
-        Class arr_cls = objc_getClass("NSArray");
-        if (arr_cls) {
-            id empty = ((id (*)(Class, SEL))objc_msgSend)(arr_cls, sel_registerName("array"));
-            if (empty) {
-                cached_output_devices = ((id (*)(id, SEL))objc_msgSend)(empty, sel_registerName("retain"));
-            }
-        }
-    });
-}
-
-static id
-sb26_output_available_devices(id self, SEL cmd)
-{
-    (void)self;
-    (void)cmd;
-    sb26_update_cached_devices();
-    return cached_output_devices;
-}
-
-static void
-sb26_mru_start_detailed_discovery(id self, SEL cmd)
-{
-    /*
-     * MediaRemoteUI / MRUMirroringController must execute on the main thread
-     * so that its delegate callbacks (-[MRUMirroringViewController mirroringController:...])
-     * remain on the main thread, avoiding UIKit multithreading assertions.
-     */
-    Class thread_cls = objc_getClass("NSThread");
-    BOOL on_main = thread_cls ? ((BOOL (*)(Class, SEL))objc_msgSend)(thread_cls, sel_registerName("isMainThread")) : YES;
-
-    if (!on_main) {
-        if (self) {
-            ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (orig_mru_start_discovery) {
-                orig_mru_start_discovery(self, cmd);
-            }
-            sb26_update_cached_devices();
-            if (self) {
-                ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
-            }
-        });
-        return;
-    }
-
-    if (orig_mru_start_discovery) {
-        orig_mru_start_discovery(self, cmd);
-    }
-    sb26_update_cached_devices();
-}
-
-static void
-sb26_output_set_discovery_mode(id self, SEL cmd, long long mode)
-{
-    (void)self;
-    (void)cmd;
-    (void)mode;
-}
-
-static long long
-sb26_output_discovery_mode(id self, SEL cmd)
-{
-    (void)self;
-    (void)cmd;
-    return 0;
-}
-
-static BOOL
-sb26_output_device_presence_detected(id self, SEL cmd)
-{
-    (void)self;
-    (void)cmd;
-    return NO;
-}
-
-static void
-sb26_routes_changed_cf_callback(CFNotificationCenterRef center, void *observer,
-                                CFStringRef name, const void *object,
-                                CFDictionaryRef userInfo)
-{
-    (void)center;
-    (void)observer;
-    (void)name;
-    (void)object;
-    (void)userInfo;
-    sb26_update_cached_devices();
-}
-
-static void
-install_screen_mirroring_hooks(Class cls)
-{
-    static int mirroring_done;
-    if (mirroring_done || !cls) return;
-
-    Method m_devs = class_getInstanceMethod(cls, sel_registerName("availableOutputDevices"));
-    if (m_devs) {
-        orig_av_available_devices = (id (*)(id, SEL))method_getImplementation(m_devs);
-        method_setImplementation(m_devs, (IMP)sb26_output_available_devices);
-    }
-    Method m_set_mode = class_getInstanceMethod(cls, sel_registerName("setDiscoveryMode:"));
-    if (m_set_mode) {
-        method_setImplementation(m_set_mode, (IMP)sb26_output_set_discovery_mode);
-    }
-    Method m_get_mode = class_getInstanceMethod(cls, sel_registerName("discoveryMode"));
-    if (m_get_mode) {
-        method_setImplementation(m_get_mode, (IMP)sb26_output_discovery_mode);
-    }
-    Method m_presence = class_getInstanceMethod(cls, sel_registerName("devicePresenceDetected"));
-    if (m_presence) {
-        method_setImplementation(m_presence, (IMP)sb26_output_device_presence_detected);
-    }
-
-    /* Register notifications to drive route updates via CFNotificationCenter */
-    CFNotificationCenterRef local = CFNotificationCenterGetLocalCenter();
-    if (local) {
-        CFNotificationCenterAddObserver(local, NULL, sb26_routes_changed_cf_callback,
-                                        CFSTR("AVOutputDeviceDiscoverySessionAvailableOutputDevicesDidChangeNotification"),
-                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-        CFNotificationCenterAddObserver(local, NULL, sb26_routes_changed_cf_callback,
-                                        CFSTR("AvailableRoutesChangedNotification"),
-                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-    }
-
-    mirroring_done = 1;
-    fprintf(stderr, "sb26: AVOutputDeviceDiscoverySession async interception installed\n");
-}
-
-static void
-install_mru_mirroring_hooks(Class cls)
-{
-    static int mru_done;
-    if (mru_done || !cls) return;
-
-    Method m_devs = class_getInstanceMethod(cls, sel_registerName("availableOutputDevices"));
-    if (m_devs) {
-        orig_mru_available_devices = (id (*)(id, SEL))method_getImplementation(m_devs);
-        method_setImplementation(m_devs, (IMP)sb26_output_available_devices);
-    }
-    Method m_start = class_getInstanceMethod(cls, sel_registerName("startDetailedDiscovery"));
-    if (m_start) {
-        orig_mru_start_discovery = (void (*)(id, SEL))method_getImplementation(m_start);
-        method_setImplementation(m_start, (IMP)sb26_mru_start_detailed_discovery);
-    }
-
-    mru_done = 1;
-    fprintf(stderr, "sb26: MRUMirroringController async interception installed\n");
 }

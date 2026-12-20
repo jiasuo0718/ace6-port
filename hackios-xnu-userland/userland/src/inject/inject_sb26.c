@@ -875,12 +875,6 @@ discovery_image_callback(const struct mach_header *header, intptr_t slide)
     Class airdrop = objc_getClass("SFAirDropDiscoveryController");
     if (airdrop) install_airdrop_hooks(airdrop);
 
-    Class session = objc_getClass("AVOutputDeviceDiscoverySession");
-    if (session) install_screen_mirroring_hooks(session);
-
-    Class mru = objc_getClass("MRUMirroringController");
-    if (mru) install_mru_mirroring_hooks(mru);
-
     sb26_install_localization_hooks();
 }
 
@@ -935,11 +929,6 @@ install_sb26(void)
     _dyld_register_func_for_add_image(discovery_image_callback);
     Class airdrop_cls = objc_getClass("SFAirDropDiscoveryController");
     if (airdrop_cls) install_airdrop_hooks(airdrop_cls);
-    Class session_cls = objc_getClass("AVOutputDeviceDiscoverySession");
-    if (session_cls) install_screen_mirroring_hooks(session_cls);
-    Class mru_cls = objc_getClass("MRUMirroringController");
-    if (mru_cls) install_mru_mirroring_hooks(mru_cls);
-
     if (strcmp(prog, "SpringBoard") != 0) return;
 
     size_t size = 0;
