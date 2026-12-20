@@ -275,11 +275,16 @@ annibale_audio_cdev_init(void)
 
         # Ace 6 AudioReach guard: remove K90 +12 dB digital preamp overdrive (0 dB unity preamp)
         reach_rel = Path('bsd/dev/annibale/annibale_audio_reach.c')
-        reach_src = resident.one(
-            (witness.SOURCE / reach_rel).read_text(),
-            '\tannibale_guard_configure(true, 18 * 8);',
-            '\tannibale_guard_configure(true, 0);',
-        )
+        reach_src = (witness.SOURCE / reach_rel).read_text()
+        if '\tannibale_guard_configure(true, 18 * 8);' in reach_src:
+            reach_src = resident.one(
+                reach_src,
+                '\tannibale_guard_configure(true, 18 * 8);',
+                '\tannibale_guard_configure(true, 0);',
+            )
+        else:
+            e.require(reach_src.count('\tannibale_guard_configure(true, 0);') == 1,
+                      'unexpected annibale_audio_reach.c guard setting')
         (bsd_dir / 'annibale_audio_reach.c').write_text(reach_src)
         reach_orig, reach_cwd, reach_args = launchd._recipe(db, cc, reach_rel, witness.DB.parent / 'bsd/DEVELOPMENT')
         reach_cmd = list(reach_args)
