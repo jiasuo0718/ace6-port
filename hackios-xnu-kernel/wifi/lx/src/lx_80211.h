@@ -61,6 +61,9 @@ struct lx_radio {
 	struct linuxkpi_ieee80211_regdomain *regd;
 	struct ieee80211_vif *vif;		/* the one interface, while it is up */
 	void *vif_memory;
+	struct lx_awdl *awdl;			/* only during a P2P dwell, protected by lx_os_lock */
+	bool awdl_offchannel;			/* includes retuning before and after the RX window */
+	struct nw_awdl_proto *awdl_proto;	/* station thread, until disassociation */
 	bool started;
 
 	/* a scan */
@@ -133,6 +136,7 @@ void lx_station_down(struct lx_radio *radio);
 int lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool quiet, const struct annibale_sta_scan *what);
 
 int lx_radio_state_mode(void);
+int lx_awdl_listen(unsigned frequency);
 void lx_pci_wake_rings(void);
 
 #endif

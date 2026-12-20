@@ -16,9 +16,12 @@
 #define BT_BAUD                 115200u
 #define BT_UART_RX_BYTES        4096u   /* annibale_bt_uart.c's receive buffer */
 #define BT_BAUD_HIGH            3000000u
+#define QCA_BAUDRATE_115200     0x00
+#define QCA_BAUDRATE_3000000    0x0e
 
 /* clocks, pins and the engine's own checks (protocol, FIFO interface); false after saying why */
 bool annibale_bt_uart_open(void);
+bool annibale_bt_uart_reset(void);
 /* 8N1, RTS/CTS flow control, BT_BAUD at that oversampling (16 or 32); the receiver started, the buffer emptied */
 bool annibale_bt_uart_config(uint32_t oversampling);
 /* dynamic baud rate switch (115200 <-> 3000000): reconfigures S6 RCG clock & GENI dividers */
@@ -36,8 +39,8 @@ void annibale_bt_uart_take(uint32_t length);
 void annibale_bt_uart_status(const char *when);
 void annibale_bt_hex(const char *what, const uint8_t *data, uint32_t length);
 
-/* WCN7850 vendor command 0xFC48 baud rate transition sequence */
-bool annibale_bt_hci_set_baudrate(uint32_t baud);
+/* Hold RFR inactive during a controller baud transition, then restore automatic flow control. */
+void annibale_bt_uart_flow_control(bool enabled);
 
 /* bt=4 (annibale_bt_ios.c): /dev/uart.bluetooth, com.apple.uart.sk.bluetooth and the Skywalk nexus for bluetoothd */
 void annibale_bt_ios_early(void);

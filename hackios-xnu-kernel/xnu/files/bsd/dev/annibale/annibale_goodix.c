@@ -24,10 +24,12 @@
  * drivers/input/touchscreen/goodix_berlin_*, and the phone's own device tree.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/annibale_input.h>
 #include <sys/systm.h>
 
@@ -569,6 +571,27 @@ goodix_any_contact_down(void)
 	return false;
 }
 
+/*
+ * Idle look interval while the panel is off. The latched edge only says that a report came; the
+ * chip keeps just its latest frame, so a look must come while the finger is still down, or a
+ * tap that went down and up between two looks reads as an empty frame and wakes nothing. The
+ * interval stays shorter than a light tap; each look is two TLMM register reads, with no SPI
+ * transfer unless an edge was latched.
+ */
+#define GOODIX_PANEL_OFF_MS     30u
+
+static bool goodix_panel_off;
+
+/* MiniIOMobileFramebuffer's power requests: the panel turning off slows the idle looks. */
+void
+annibale_touch_display_power(bool on)
+{
+	__atomic_store_n(&goodix_panel_off, !on, __ATOMIC_RELEASE);
+	if (on) {
+		thread_wakeup((event_t)&goodix_panel_off);
+	}
+}
+
 static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -636,7 +659,9 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				annibale_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (looked - last_poll_us >= GOODIX_FALLBACK_US) {
+		} else if (!(int_latched && __atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE)) &&
+		    looked - last_poll_us >= GOODIX_FALLBACK_US) {
+			/* with the panel off, the latched edge stands in for the fallback read */
 			chip_poll();
 			read_at = micros_now();
 			last_poll_us = read_at;
@@ -652,7 +677,17 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0,
 			    sched.active_us, sched.idle_us, report_rate);
 		}
-		sleep_us(goodix_poll_next_sleep_us(&sched, looked, read_at, waiting, goodix_any_contact_down()));
+		uint32_t pause_us = goodix_poll_next_sleep_us(&sched, looked, read_at, waiting, goodix_any_contact_down());
+		if (__atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE) && !sched.in_active) {
+			assert_wait_timeout((event_t)&goodix_panel_off, THREAD_UNINT, GOODIX_PANEL_OFF_MS, NSEC_PER_MSEC);
+			if (!__atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE)) {
+				thread_wakeup((event_t)&goodix_panel_off);  /* the panel came on before the wait began */
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+			sched.next_deadline_us = 0;
+		} else {
+			sleep_us(pause_us);
+		}
 	}
 }
 
@@ -671,10 +706,4 @@ annibale_goodix_init(void)
 	if (kernel_thread_start(goodix_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
-}
-
-void
-annibale_touch_display_power(bool on)
-{
-	(void)on;
 }

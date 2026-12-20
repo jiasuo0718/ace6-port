@@ -1,0 +1,28 @@
+#!/bin/sh
+# 提交前检查：文档格式、单文件行数、敏感串。
+# 安装：git config core.hooksPath tools/githooks
+
+set -e
+
+# 1. 文档格式（本次改动含 Markdown 时全量检查）
+if git diff --cached --name-only --diff-filter=ACM | grep -q '\.md$'; then
+  python3 tools/check-docs.py
+fi
+
+# 2. 单文件行数上限 1200
+for f in $(git diff --cached --name-only --diff-filter=ACM \
+           | grep -E '\.(c|h|m|mm|py|sh)$' || true); do
+  n=$(wc -l < "$f")
+  if [ "$n" -gt 1200 ]; then
+    echo "✗ $f 有 $n 行，超过 1200 上限"
+    echo "  按职责拆成 .inc / *_private.h，或在该文件头注明不可拆理由"
+    exit 1
+  fi
+done
+
+# 3. 敏感串：绝对路径、MAC、序列号、内网 IP
+if git diff --cached -U0 | grep -qE '/Users/|([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|NLS[0-9]{9}|[^0-9]192\.168\.'; then
+  echo "✗ 暂存内容命中敏感串：绝对路径 / MAC 地址 / 设备序列号 / 内网 IP"
+  echo "  这些只能放在 .gitignore 忽略的 out/ 或 ace6-backup/"
+  exit 1
+fi

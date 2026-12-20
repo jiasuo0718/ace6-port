@@ -42,8 +42,9 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
 #define TLMM_PHYS               0x0f100000UL
 #define PIN_FIRST               24
 #define PIN_COUNT               4
-#define PIN_CTL(p)              (tlmm + 0x1000UL * ((p) - PIN_FIRST))
+#define PIN_CTL(p)              (base + 0x1000UL * ((p) - PIN_FIRST))
 #define PIN_FUNC1               (1u << 2)
+#define PIN_PULL_DOWN           1u
 #define PIN_PULL_UP             3u
 #define PIN_EGPIO               (1u << 11)      /* an eGPIO pad: bit 12 hands it to the application processor */
 #define PIN_EGPIO_OURS          (1u << 12)
@@ -96,6 +97,7 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
 #define SE_GENI_RX_FIFO_STATUS  0x804           /* bit 31 last, [30:28] valid bytes of the last word, [24:0] words */
 #define SE_GENI_RX_WATERMARK    0x810
 #define SE_GENI_RX_RFR_WM       0x814
+#define SE_GENI_IOS             0x908           /* IO2 bit 1 low: CTS asserted */
 #define SE_GSI_EVENT_EN         0xe18
 #define SE_IRQ_EN               0xe1c
 #define SE_HW_PARAM_0           0xe24           /* [21:16] TX FIFO depth in words */
@@ -116,6 +118,7 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
 static vm_offset_t gcc, tlmm, se;
 static uint32_t se_hz, se_clock_select;
 static uint32_t current_baud = BT_BAUD;
+static uint32_t uart_oversampling = 16;
 static uint32_t rx_fifo_overruns;
 SYSCTL_DECL(_kern_annibale);
 SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_baud, CTLFLAG_RD | CTLFLAG_LOCKED, &current_baud, 0,
@@ -124,6 +127,33 @@ SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_rx_overruns, CTLFLAG_RD | CTLFLAG_
     "Observed GENI RX FIFO write overrun indications");
 static uint8_t rx_buf[BT_UART_RX_BYTES];
 static uint32_t rx_len;
+
+/* uart_config is only called for the ROM probe. Its first TX runs on the boot thread, before IRQ attach. */
+enum rom_tx_point { ROM_RX_START, ROM_BEFORE_TX, ROM_TX_QUEUED, ROM_RX_NO_ROOM, ROM_TX_DEADLINE, ROM_TX_STOPPED, ROM_TX_POINTS };
+static bool trace_next_rom_tx, tracing_rom_tx;
+static struct rom_tx_sample {
+	bool seen;
+	uint64_t ticks;
+	uint32_t ios, status, tx_fifo, rx_fifo, m_irq, s_irq, buffered;
+} rom_tx_samples[ROM_TX_POINTS];
+
+static void
+sample_rom_tx(enum rom_tx_point point)
+{
+	struct rom_tx_sample *s = &rom_tx_samples[point];
+	if ((!tracing_rom_tx && point != ROM_RX_START) || s->seen) {
+		return;
+	}
+	s->seen = true;
+	s->ticks = mach_absolute_time();
+	s->ios = rd(se + SE_GENI_IOS);
+	s->status = rd(se + SE_GENI_STATUS);
+	s->tx_fifo = rd(se + SE_GENI_TX_FIFO_STATUS);
+	s->rx_fifo = rd(se + SE_GENI_RX_FIFO_STATUS);
+	s->m_irq = rd(se + SE_GENI_M_IRQ_STATUS);
+	s->s_irq = rd(se + SE_GENI_S_IRQ_STATUS);
+	s->buffered = rx_len;
+}
 
 uint32_t
 annibale_bt_uart_get_baud(void)
@@ -213,24 +243,27 @@ clock_rate(void)
 }
 
 static void
-pins(void)
+pins(vm_offset_t base, bool uart)
 {
-	static const uint32_t config[PIN_COUNT] = {
-		PIN_FUNC1,                      /* 24 CTS */
-		PIN_FUNC1,                      /* 25 RFR */
-		PIN_FUNC1 | PIN_PULL_UP,        /* 26 TX */
-		PIN_FUNC1 | PIN_PULL_UP,        /* 27 RX */
-	};
+	static const uint32_t parked[PIN_COUNT] = { 0, PIN_PULL_DOWN, PIN_PULL_UP, PIN_PULL_DOWN };
+	static const uint32_t active[PIN_COUNT] = { 0, PIN_PULL_DOWN, PIN_PULL_UP, 0 };
 	uint32_t before[PIN_COUNT];
 
 	for (unsigned i = 0; i < PIN_COUNT; i++) {
 		vm_offset_t ctl = PIN_CTL(PIN_FIRST + i);
 
 		before[i] = rd(ctl);
-		wr(ctl, config[i] | ((before[i] & PIN_EGPIO) ? PIN_EGPIO_OURS : 0));
+		uint32_t mode = uart ? PIN_FUNC1 | active[i] : parked[i];
+		wr(ctl, mode | ((before[i] & PIN_EGPIO) ? PIN_EGPIO_OURS : 0));
 	}
 	bt_say("bt: pins: GPIO24-27 %#x %#x %#x %#x -> %#x %#x %#x %#x\n", before[0], before[1], before[2], before[3],
 	    rd(PIN_CTL(24)), rd(PIN_CTL(25)), rd(PIN_CTL(26)), rd(PIN_CTL(27)));
+}
+
+void
+annibale_bt_uart_park(vm_offset_t tlmm_base)
+{
+	pins(tlmm_base + 0x1000UL * PIN_FIRST, false);
 }
 
 #define SE14_GIC_SPI_ID 0x1cdu
@@ -283,9 +316,11 @@ annibale_bt_uart_open(void)
 		bt_say("bt: stop: clock: s6 branch stays off (%#x)\n", rd(gcc + GCC_QUP2_S6_CBCR));
 		return false;
 	}
-	pins();
+	pins(tlmm, true);
 	return true;
 }
+
+static bool tx_stop_pending;
 
 /* a running M (TX) or S (RX) command stopped: cancel, abort if that is not enough */
 static void
@@ -297,13 +332,55 @@ stop_command(uint32_t ctrl, uint32_t active)
 			us(1);
 		}
 	}
-	wr(se + SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
-	wr(se + SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
+	/* The other sequencer can complete while cancellation is in progress. */
+	uint32_t clear = ctrl == SE_GENI_M_CMD_CTRL ? SE_GENI_M_IRQ_CLEAR : SE_GENI_S_IRQ_CLEAR;
+	wr(se + clear, 0xffffffffu);
+	if (active == GENI_M_ACTIVE) {
+		tx_stop_pending = (rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE) != 0;
+	}
 }
 
-/* geni_se_config_packing(8 bits, 4 per word, LSB first): FIFO words carry the bytes in order */
+static bool
+stop_uart_commands(void)
+{
+	stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
+	stop_command(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
+	if (rd(se + SE_GENI_STATUS) & (GENI_M_ACTIVE | GENI_S_ACTIVE)) {
+		bt_say("bt: stop: UART sequencer still active after cancel and abort\n");
+		return false;
+	}
+	return true;
+}
+
+bool
+annibale_bt_uart_reset(void)
+{
+	if (!stop_uart_commands()) {
+		return false;
+	}
+	pins(tlmm, false);
+	bool reset = mhi_pcie_reset_bt();
+	uint32_t depth = rd(se + SE_HW_PARAM_1) >> 16 & 0x3f;
+	uint32_t drained = 0;
+	while (drained < depth && (rd(se + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu)) {
+		(void)rd(se + SE_GENI_RX_FIFO);
+		drained++;
+	}
+	rx_len = 0;
+	pins(tlmm, true);
+	bt_say("bt: ROM reset drained %u RX words\n", drained);
+	if (!reset || (rd(se + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu) ||
+	    (rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu)) {
+		annibale_bt_uart_status("reset failed");
+		return false;
+	}
+	return true;
+}
+
+/* geni_se_config_packing vectors for 8-bit characters, LSB first. At 3 Mbaud the
+ * last 1-3 bytes can stay in a four-character RX word until another event arrives. */
 static void
-packing(void)
+packing(uint32_t baud)
 {
 	uint32_t cfg[4];
 
@@ -313,8 +390,8 @@ packing(void)
 	cfg[3] |= 1;
 	wr(se + SE_GENI_TX_PACK0, cfg[0] | cfg[1] << 10);
 	wr(se + SE_GENI_TX_PACK1, cfg[2] | cfg[3] << 10);
-	wr(se + SE_GENI_RX_PACK0, cfg[0] | cfg[1] << 10);
-	wr(se + SE_GENI_RX_PACK1, cfg[2] | cfg[3] << 10);
+	wr(se + SE_GENI_RX_PACK0, baud == BT_BAUD_HIGH ? cfg[0] | 1u : cfg[0] | cfg[1] << 10);
+	wr(se + SE_GENI_RX_PACK1, baud == BT_BAUD_HIGH ? 0 : cfg[2] | cfg[3] << 10);
 	wr(se + SE_GENI_BYTE_GRAN, 0);
 }
 
@@ -328,8 +405,9 @@ annibale_bt_uart_config(uint32_t oversampling)
 		return false;
 	}
 	rx_depth = rx_depth ? rx_depth : 16;
-	stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
-	stop_command(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
+	if (!stop_uart_commands()) {
+		return false;
+	}
 	/* geni_se_init and FIFO mode */
 	wr(se + SE_GSI_EVENT_EN, 0);
 	wr(se + SE_GENI_CGC_CTRL, rd(se + SE_GENI_CGC_CTRL) | 0x7f);
@@ -340,7 +418,7 @@ annibale_bt_uart_config(uint32_t oversampling)
 	wr(se + SE_GENI_S_IRQ_EN, 0);
 	wr(se + SE_GENI_M_IRQ_EN, 0);
 	wr(se + SE_GENI_DMA_MODE, rd(se + SE_GENI_DMA_MODE) & ~1u);
-	packing();
+	packing(BT_BAUD);
 	wr(se + SE_GENI_RX_WATERMARK, 2);
 	wr(se + SE_GENI_RX_RFR_WM, rx_depth - 2);
 	/* set_termios: 8N1, the chip's CTS honoured, RFR automatic, stale after 16 characters' time */
@@ -359,94 +437,87 @@ annibale_bt_uart_config(uint32_t oversampling)
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
 	rx_len = 0;
+	memset(rom_tx_samples, 0, sizeof(rom_tx_samples));
+	sample_rom_tx(ROM_RX_START);
+	trace_next_rom_tx = true;
+	uart_oversampling = oversampling;
 	current_baud = BT_BAUD;
 	bt_say("bt: uart: %u 8N1 RTS/CTS, oversampling %u, divider %u of %u Hz, RX FIFO %u words\n", BT_BAUD,
 	    oversampling, divider, se_hz, rx_depth);
 	return true;
 }
 
+void
+annibale_bt_uart_flow_control(bool enabled)
+{
+	wr(se + SE_UART_MANUAL_RFR, enabled ? 0 : ((1u << 31) | (1u << 1)));
+	wr(se + SE_UART_TX_TRANS_CFG, enabled ? 0 : (1u << 1));
+}
+
 bool
 annibale_bt_uart_set_baud(uint32_t baud)
 {
 	vm_offset_t r = gcc + GCC_QUP2_S6_RCG;
-	uint32_t oversampling = 16;
-	uint32_t divider, rx_depth;
+	uint32_t oversampling = uart_oversampling;
+	uint32_t clock_hz = 0, select = 0;
 
-	if (baud != 115200u && baud != 3000000u) {
+	if (baud != BT_BAUD && baud != BT_BAUD_HIGH) {
 		bt_say("bt: stop: uart: unsupported baud %u (supported: 115200, 3000000)\n", baud);
 		return false;
 	}
-	if (rd(r + RCG_DFSR) & 1) {
-		se_hz = 0;
+	if (rd(r) & 1) {
+		bt_say("bt: stop: previous s6 clock update is pending\n");
+		return false;
+	}
+	bool dfs = (rd(r + RCG_DFSR) & 1) != 0;
+	if (dfs) {
 		for (uint32_t level = 0; level < 8; level++) {
 			uint32_t hz = rcg_hz(rd(r + RCG_PERF_CFG(level)), rd(r + RCG_PERF_M(level)), rd(r + RCG_PERF_N(level)));
 
-			if (hz != 0 && hz % (baud * oversampling) == 0 && (se_hz == 0 || hz < se_hz)) {
-				se_hz = hz;
-				se_clock_select = level;
+			if (hz != 0 && hz % (baud * oversampling) == 0 && (clock_hz == 0 || hz < clock_hz)) {
+				clock_hz = hz;
+				select = level;
 			}
 		}
-		if (se_hz == 0) {
-			bt_say("bt: stop: clock: no DFS preset rate divides into %u x 16\n", baud);
+		if (clock_hz == 0) {
+			bt_say("bt: stop: clock: no DFS preset rate divides into %u x %u\n", baud, oversampling);
 			return false;
 		}
-		bt_say("bt: clock: s6 DFS preset %u selected for %u baud (%u Hz)\n", se_clock_select, baud, se_hz);
-	} else if (baud == 3000000u) {
-		/*
-		 * 3 Mbaud transition:
-		 * S6 parent GPLL0 even is 300,000,000 Hz.
-		 * 3,000,000 * 16 = 48,000,000 Hz (48 MHz).
-		 * M / N = 48 / 300 = 4 / 25.
-		 */
-		uint32_t m = 4, n = 25, d = 2 * (n - m), mask = 0xffff;
-
-		wr(r + 8, m & mask);
-		wr(r + 0xc, ~(n - m) & mask);
-		wr(r + 0x10, ~d & mask);
-		wr(r + 4, (rd(r + 4) & (1u << 20)) | 1u | 6u << 8 | 2u << 12);
-		wr(r, rd(r) | 1);
-		for (int i = 0; i < 1000 && (rd(r) & 1); i++) {
-			us(1);
-		}
-		se_hz = rcg_hz(rd(r + 4), rd(r + 8), rd(r + 0xc));
-		se_clock_select = 0;
-		bt_say("bt: clock: s6 switched to 3 Mbaud RCG (%u Hz, update %s)\n", se_hz,
-		    (rd(r) & 1) ? "PENDING" : "taken");
-	} else {
-		/* 115200 baud: GPLL0 even through M/N 384/15625 = 7.3728 MHz */
-		uint32_t m = 384, n = 15625, d = n, mask = 0xffff;
-
-		wr(r + 8, m & mask);
-		wr(r + 0xc, ~(n - m) & mask);
-		d = d < m ? m : d > 2 * (n - m) ? 2 * (n - m) : d;
-		wr(r + 0x10, ~d & mask);
-		wr(r + 4, (rd(r + 4) & (1u << 20)) | 1u | 6u << 8 | 2u << 12);
-		wr(r, rd(r) | 1);
-		for (int i = 0; i < 1000 && (rd(r) & 1); i++) {
-			us(1);
-		}
-		se_hz = rcg_hz(rd(r + 4), rd(r + 8), rd(r + 0xc));
-		se_clock_select = 0;
-		bt_say("bt: clock: s6 switched to 115200 baud RCG (%u Hz, update %s)\n", se_hz,
-		    (rd(r) & 1) ? "PENDING" : "taken");
 	}
-
-	if ((rd(r) & 1) || se_hz == 0 || se_hz % (baud * oversampling) != 0) {
-		bt_say("bt: stop: clock: s6 rate %u Hz cannot divide into %u x 16\n", se_hz, baud);
+	if (!stop_uart_commands()) {
 		return false;
 	}
+	if (!dfs) {
+		/* GPLL0 even (300 MHz) supplies either rate through its M/N divider. */
+		uint32_t m = baud == BT_BAUD ? 384 : oversampling / 4u;
+		uint32_t n = baud == BT_BAUD ? 15625 : 25;
 
-	divider = se_hz / (baud * oversampling);
-	rx_depth = rd(se + SE_HW_PARAM_1) >> 16 & 0x3f;
+		wr(r + 8, m);
+		wr(r + 0xc, ~(n - m) & 0xffffu);
+		wr(r + 0x10, ~n & 0xffffu);
+		wr(r + 4, (rd(r + 4) & (1u << 20)) | 1u | 6u << 8 | 2u << 12);
+		wr(r, rd(r) | 1);
+		for (int i = 0; i < 1000 && (rd(r) & 1); i++) {
+			us(1);
+		}
+		clock_hz = rcg_hz(rd(r + 4), rd(r + 8), rd(r + 0xc));
+		if ((rd(r) & 1) || clock_hz == 0 || clock_hz % (baud * oversampling) != 0) {
+			bt_say("bt: stop: clock: s6 rate %u Hz, update %#x, requested %u x %u\n", clock_hz,
+			    rd(r), baud, oversampling);
+			return false;
+		}
+	}
+	uint32_t divider = clock_hz / (baud * oversampling);
+	uint32_t rx_depth = rd(se + SE_HW_PARAM_1) >> 16 & 0x3f;
 	rx_depth = rx_depth ? rx_depth : 16;
 
-	stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
-	stop_command(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
-
-	wr(se + SE_GENI_CLK_SEL, se_clock_select);
+	packing(baud);
+	wr(se + SE_GENI_CLK_SEL, select);
 	wr(se + SE_GENI_M_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
+	se_hz = clock_hz;
+	se_clock_select = select;
 	current_baud = baud;
 	bt_say("bt: uart: baud switched to %u, divider %u of %u Hz, RX FIFO %u words\n", baud, divider, se_hz, rx_depth);
 	return true;
@@ -504,13 +575,21 @@ annibale_bt_uart_poll(void)
 	annibale_bt_uart_irq_clear();
 
 	/* words left in the FIFO when the buffer is full hold RFR, so the chip waits rather than loses bytes */
-	for (uint32_t i = 0; i < words && rx_len + 4 <= sizeof(rx_buf); i++) {
-		uint32_t word = rd(se + SE_GENI_RX_FIFO), bytes = 4;
+	for (uint32_t i = 0; i < words; i++) {
+		uint32_t bytes = current_baud == BT_BAUD_HIGH ? 1 : 4;
 
-		if (i + 1 == words && (status & (1u << 31))) {
+		if (bytes == 4 && i + 1 == words && (status & (1u << 31))) {
 			bytes = status >> 28 & 7;
 			bytes = bytes ? bytes : 4;
 		}
+		if (bytes > sizeof(uint32_t)) {
+			break;
+		}
+		if (bytes > sizeof(rx_buf) - rx_len) {
+			sample_rom_tx(ROM_RX_NO_ROOM);
+			break;
+		}
+		uint32_t word = rd(se + SE_GENI_RX_FIFO);
 		for (uint32_t k = 0; k < bytes; k++) {
 			rx_buf[rx_len++] = (uint8_t)(word >> (8 * k));
 		}
@@ -534,12 +613,18 @@ annibale_bt_uart_take(uint32_t length)
 	rx_len -= length;
 }
 
-bool
-annibale_bt_uart_write(const uint8_t *data, uint32_t length)
+static bool
+uart_fifo_write(const uint8_t *data, uint32_t length)
 {
 	uint32_t depth = rd(se + SE_HW_PARAM_0) >> 16 & 0x3f;
 	uint64_t span, deadline;
 
+	if (tx_stop_pending) {
+		if (rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE) {
+			return false;
+		}
+		tx_stop_pending = false;
+	}
 	depth = depth ? depth : 16;
 	nanoseconds_to_absolutetime(1000ULL * NSEC_PER_MSEC, &span);
 	deadline = mach_absolute_time() + span;
@@ -551,6 +636,7 @@ annibale_bt_uart_write(const uint8_t *data, uint32_t length)
 
 		for (int t = 0; (rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu) + 1 >= depth; t++) {
 			if (mach_absolute_time() >= deadline) {
+				sample_rom_tx(ROM_TX_DEADLINE);
 				bt_say("bt: uart: TX FIFO stays at %u words after %u of %u bytes (CTS held?)\n",
 				    rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu, i, length);
 				annibale_bt_uart_status("tx deadline");
@@ -569,6 +655,7 @@ annibale_bt_uart_write(const uint8_t *data, uint32_t length)
 		}
 		wr(se + SE_GENI_TX_FIFO, word);
 	}
+	sample_rom_tx(ROM_TX_QUEUED);
 	for (int t = 0;; t++) {
 		if (rd(se + SE_GENI_M_IRQ_STATUS) & CMD_DONE) {
 			wr(se + SE_GENI_M_IRQ_CLEAR, CMD_DONE);
@@ -589,11 +676,41 @@ annibale_bt_uart_write(const uint8_t *data, uint32_t length)
 			us(200);
 		}
 	}
+	sample_rom_tx(ROM_TX_DEADLINE);
 	bt_say("bt: uart: TX of %u bytes not done (TX FIFO %#x, M IRQ %#x)\n", length, rd(se + SE_GENI_TX_FIFO_STATUS),
 	    rd(se + SE_GENI_M_IRQ_STATUS));
 	annibale_bt_uart_status("tx deadline");
 	stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
 	return false;
+}
+
+bool
+annibale_bt_uart_write(const uint8_t *data, uint32_t length)
+{
+	static const char *const points[ROM_TX_POINTS] = {
+		"rx-start", "before-tx", "tx-queued", "rx-no-room", "tx-deadline", "tx-stopped"
+	};
+
+	if (!trace_next_rom_tx) {
+		return uart_fifo_write(data, length);
+	}
+	trace_next_rom_tx = false;
+	tracing_rom_tx = true;
+	sample_rom_tx(ROM_BEFORE_TX);
+	bool sent = uart_fifo_write(data, length);
+	if (!sent) {
+		sample_rom_tx(ROM_TX_STOPPED);
+	}
+	tracing_rom_tx = false;
+	for (unsigned i = 0; i < ROM_TX_POINTS; i++) {
+		const struct rom_tx_sample *s = &rom_tx_samples[i];
+		if (s->seen && (!sent || i == ROM_BEFORE_TX)) {
+			bt_say("bt: ROM TX %s ticks=%llu os=%u cts=%u status=%#x tx=%#x rx=%#x mi=%#x si=%#x buffered=%u\n",
+			    points[i], (unsigned long long)s->ticks, uart_oversampling, (s->ios & (1u << 1)) == 0,
+			    s->status, s->tx_fifo, s->rx_fifo, s->m_irq, s->s_irq, s->buffered);
+		}
+	}
+	return sent;
 }
 
 void

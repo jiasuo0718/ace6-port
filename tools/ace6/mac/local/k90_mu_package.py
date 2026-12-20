@@ -39,7 +39,7 @@ CMD = ('rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 cpus=7 bootcpu
        'fb_threads=2 fb_hz=120 fb_ca_hz=120 dl_max=1 fbwidth=1320 fbheight=2868 fbpitch=460 '
        'touchscreen=1 touch_lat=0 ace6_buttons=1 lowdma=0xa8000000 lowdma_mb=128 pcie=10 '
        'pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 pcie_aop_pdc=1 '
-       'pcie_rddm=1 pcie_bdf=bdwlang.elf wifi=1 wifi_mlo=1 wifi_station=1 '
+       'pcie_rddm=1 pcie_bdf=bdwlang.elf wifi=1 wifi_mlo=1 wifi_station=1 wifi_awdl=1 fb_overlay=1 '
        'bt=4 torch=1 hv_haptic=4 cam=5 cam_hw=1 -v')
 
 

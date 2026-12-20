@@ -1,0 +1,36 @@
+#!/bin/sh
+# 提交信息检查：<area>: <summary>、≤72 字符、无句号、带验证档位。
+# 安装：git config core.hooksPath tools/githooks
+
+msg=$(cat "$1")
+head=$(echo "$msg" | head -1)
+
+case "$head" in
+  [a-z]*": "[a-z]*) ;;
+  *)
+    echo "✗ 标题须为 <area>: <summary>，area 与 summary 均小写开头"
+    echo "  area 取：camera audio display ufs loader tools docs"
+    exit 1
+    ;;
+esac
+
+len=${#head}
+if [ "$len" -gt 72 ]; then
+  echo "✗ 标题 ${len} 字符，超过 72"
+  exit 1
+fi
+
+case "$head" in
+  *.)
+    echo "✗ 标题结尾不要加句号"
+    exit 1
+    ;;
+esac
+
+if ! echo "$msg" | grep -qE '^(Tested|Not tested):'; then
+  echo "✗ 正文缺 Tested: 或 Not tested: 行"
+  echo "  格式：Tested: <host|ram|ufs> <sha8> <设备/日期>"
+  echo "  未验证：Not tested: <原因>"
+  exit 1
+fi
+exit 0

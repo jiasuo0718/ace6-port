@@ -257,6 +257,32 @@ publishHapticsNode(IORegistryEntry * dtRoot)
 	OSSafeReleaseNULL(existing);
 }
 
+static void
+publishDefaultsNode(IORegistryEntry * dtRoot)
+{
+	IORegistryEntry * defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
+
+	if (defaults == NULL && dtRoot != NULL) {
+		defaults = new IORegistryEntry;
+		if (defaults != NULL && defaults->init()) {
+			defaults->setName("defaults", gIODTPlane);
+			defaults->setName("defaults");
+			defaults->attachToParent(dtRoot, gIODTPlane);
+		} else {
+			OSSafeReleaseNULL(defaults);
+		}
+	}
+	if (defaults != NULL && defaults->getProperty("no-effaceable-storage") == NULL) {
+		static const uint32_t kOne = 1;
+		OSData * flag = OSData::withBytes(&kOne, sizeof(kOne));
+		if (flag != NULL) {
+			defaults->setProperty("no-effaceable-storage", flag);
+			flag->release();
+		}
+	}
+	OSSafeReleaseNULL(defaults);
+}
+
 bool
 GenericARMPE::start(IOService * provider)
 {
@@ -344,6 +370,7 @@ GenericARMPE::start(IOService * provider)
 
 	publishWifiAddress();
 	publishHapticsNode(provider);
+	publishDefaultsNode(provider);
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();
 
@@ -353,6 +380,7 @@ GenericARMPE::start(IOService * provider)
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleARMBacklightStart(this);
 	MiniAppleKeyStoreStart();
+	MiniAppleCredentialManagerStart();
 	MiniIONetworkStackStart();
 	return true;
 }

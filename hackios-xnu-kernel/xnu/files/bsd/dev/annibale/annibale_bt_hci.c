@@ -12,9 +12,8 @@
  *   bt=4  instead of the kernel's LE scan, hand the initialized chip to iOS's bluetoothd (annibale_bt_ios.c)
  *
  * Every line starts with "bt: "; a step that fails says what it read, then "bt: stop: ...", and the thread ends.
- * Nothing here touches BT_EN, the supplies or the Wi-Fi side. The link stays at 115200: the NVM's HCI transport tag
- * (17) asks for 3.2 Mbaud and in-band sleep, its tag 27 for deep sleep, and both are changed on the way to the chip,
- * as dada does, since there is no baud switch and no IBS handling here.
+ * The ROM starts at 115200. With bt_baud=3000000, select the download rate before the rampatch and
+ * carry it into NVM tag 17. Tag 17 and tag 27 keep controller sleep disabled.
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -47,8 +46,6 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define OP_LE_SCAN_ENABLE       0x200c
 #define OP_QCA_LOGGING          0xfc17
 #define OP_QCA_SET_BAUDRATE     0xfc48
-#define QCA_BAUDRATE_115200     0x00
-#define QCA_BAUDRATE_3000000    0x0e
 
 /* Qualcomm's EDL commands, all behind opcode 0xfc00; WCN3991 and later answer with Command Complete, whose return
  * parameters (ev[6] on) are cresp (0 = done) and the request type again */
@@ -83,8 +80,17 @@ ms(uint32_t n)
 	delay_for_interval(n, NSEC_PER_MSEC);
 }
 
+static uint64_t
+hci_deadline(uint32_t wait_ms)
+{
+	uint64_t span;
+
+	nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &span);
+	return mach_absolute_time() + span;
+}
+
 /*
- * The next HCI event (04, code, length, parameters) into ev, its length; 0 when none came within wait_ms.
+ * Read the next HCI event into ev before the absolute deadline. Return its length or zero on timeout.
  *
  * ACL and SCO packets ahead of it are skipped whole, by their own length. After the rampatch the SoC sends its log
  * as ACL packets on QCA_DEBUG_HANDLE, and their payload holds 04 bytes: taking such a byte for an event's start
@@ -92,15 +98,12 @@ ms(uint32_t n)
  * outside any packet (in-band sleep FC/FD/FE, line noise) are dropped; the first few runs are shown.
  */
 static uint32_t
-hci_event(uint8_t *ev, uint32_t max, uint32_t wait_ms)
+hci_event(uint8_t *ev, uint32_t max, uint64_t deadline)
 {
 	static uint32_t log_packets;
-	uint64_t end, span;
 	uint32_t shown = 0;
 
-	nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &span);
-	end = mach_absolute_time() + span;
-	for (;;) {
+	while (mach_absolute_time() < deadline) {
 		uint32_t have, skip = 0, whole = 0;
 		const uint8_t *rx = annibale_bt_uart_rx(&have);
 
@@ -147,13 +150,11 @@ hci_event(uint8_t *ev, uint32_t max, uint32_t wait_ms)
 			annibale_bt_uart_take(n);
 			return kept;
 		}
-		if (mach_absolute_time() > end) {
-			return 0;
-		}
 		if (annibale_bt_uart_poll() == 0) {
 			delay_for_interval(100, NSEC_PER_USEC);
 		}
 	}
+	return 0;
 }
 
 static bool
@@ -183,20 +184,30 @@ hci_cmd(uint16_t op, const uint8_t *param, uint32_t n, uint8_t *ev, uint32_t max
 	if (!hci_send(op, param, n)) {
 		return 0;
 	}
-	for (int others = 0; others < 16; others++) {
-		uint32_t got = hci_event(ev, max, wait_ms);
+	uint64_t deadline = hci_deadline(wait_ms);
+	unsigned shown = 0;
+
+	for (;;) {
+		uint32_t got = hci_event(ev, max, deadline);
 
 		if (got == 0) {
 			bt_say("bt: command %#06x: no answer in %u ms\n", op, wait_ms);
 			return 0;
 		}
-		if ((ev[1] == EV_COMMAND_COMPLETE && got >= 6 && (ev[4] | ev[5] << 8) == op) ||
-		    (ev[1] == EV_COMMAND_STATUS && got >= 7 && (ev[5] | ev[6] << 8) == op)) {
+		if (ev[1] == EV_COMMAND_COMPLETE && got >= 6 && (ev[4] | ev[5] << 8) == op) {
+			/* All EDL requests use 0xfc00. A late board-ID reply can arrive during NVM download. */
+			if (op != OP_EDL || n == 0 || got < 8 || ev[7] == param[0]) {
+				return got;
+			}
+		}
+		if (ev[1] == EV_COMMAND_STATUS && got >= 7 && (ev[5] | ev[6] << 8) == op) {
 			return got;
 		}
-		bt_say("bt: command %#06x: other event %#x, %u parameter bytes\n", op, ev[1], ev[2]);
+		if (shown < 4) {
+			bt_say("bt: command %#06x: other event %#x, %u parameter bytes\n", op, ev[1], ev[2]);
+			shown++;
+		}
 	}
-	return 0;
 }
 
 /* status 0 in a Command Complete of at least `least` bytes */
@@ -236,7 +247,7 @@ static void
 board_id(void)
 {
 	uint8_t cmd = EDL_BOARD_ID, ev[64];
-	uint32_t n = hci_cmd(OP_EDL, &cmd, 1, ev, sizeof(ev), 500);
+	uint32_t n = hci_cmd(OP_EDL, &cmd, 1, ev, sizeof(ev), 10000);
 
 	if (n >= 11 && ev[1] == EV_COMMAND_COMPLETE && ev[6] == 0 && ev[7] == EDL_BOARD_ID) {
 		chip.board = (uint16_t)(ev[9] << 8 | ev[10]);
@@ -285,10 +296,12 @@ nvm_edits(const uint8_t *data, uint32_t size, struct edit *edit, unsigned *count
 			break;
 		}
 		if (id == NVM_TAG_HCI && len >= 2 && *count + 2 <= 12) {
-			bt_say("bt: nvm: tag 17 (HCI transport) %02x %02x -> %02x 00: in-band sleep off, 115200\n", data[d],
-			    data[d + 1], data[d] & 0x7f);
+			uint32_t baud = annibale_bt_uart_get_baud();
+			uint8_t code = baud == BT_BAUD_HIGH ? QCA_BAUDRATE_3000000 : QCA_BAUDRATE_115200;
+			bt_say("bt: nvm: tag 17 (HCI transport) %02x %02x -> %02x %02x: in-band sleep off, %u baud\n", data[d],
+			    data[d + 1], data[d] & 0x7f, code, baud);
 			edit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] & 0x7f) };
-			edit[(*count)++] = (struct edit){ d + 1, 0 };
+			edit[(*count)++] = (struct edit){ d + 1, code };
 			hci = true;
 		} else if (id == NVM_TAG_DEEP_SLEEP && len >= 2 && *count + 2 <= 12) {
 			bt_say("bt: nvm: tag 27 (deep sleep) %02x %02x -> %02x 00\n", data[d], data[d + 1], data[d] & 0xfe);
@@ -308,7 +321,7 @@ nvm_edits(const uint8_t *data, uint32_t size, struct edit *edit, unsigned *count
 		i += 12 + len;
 	}
 	if (!hci) {
-		bt_say("bt: stop: nvm: no tag 17; sent as it is the chip would leave 115200\n");
+		bt_say("bt: stop: nvm: no tag 17; controller transport rate unknown\n");
 	}
 	return hci;
 }
@@ -380,7 +393,7 @@ download(const char *name, bool nvm)
 		}
 	}
 	if (!nvm && mode != 0) {
-		uint32_t got = hci_event(ev, sizeof(ev), 1000);
+		uint32_t got = hci_event(ev, sizeof(ev), hci_deadline(1000));
 
 		if (got) {
 			annibale_bt_hex("after the last piece", ev, got);
@@ -483,7 +496,7 @@ le_scan(void)
 	nanoseconds_to_absolutetime((uint64_t)SCAN_SECONDS * NSEC_PER_SEC, &span);
 	end = mach_absolute_time() + span;
 	while (mach_absolute_time() < end) {
-		uint32_t got = hci_event(ev, sizeof(ev), 200), at = 5;
+		uint32_t got = hci_event(ev, sizeof(ev), hci_deadline(200)), at = 5;
 
 		if (got < 5 || ev[1] != EV_LE_META || ev[3] != LE_ADVERTISING_REPORT) {
 			continue;
@@ -536,17 +549,44 @@ discard_startup_rx(void)
 	}
 }
 
+static void
+report_rom_events(void)
+{
+	uint32_t have, used = 0, events = 0, vendors = 0, dumps = 0, first_seq = 0, last_seq = 0;
+	const uint8_t *rx = annibale_bt_uart_rx(&have);
+
+	while (have - used >= 3 && rx[used] == H4_EVENT) {
+		const uint8_t *event = rx + used;
+		uint32_t size = 3u + event[2];
+		if (size > have - used) {
+			break;
+		}
+		if (event[1] == 0xff) {
+			vendors++;
+			if (size >= 8 && event[3] == 1 && event[4] == 8) {
+				last_seq = event[5] | (uint32_t)event[6] << 8;
+				if (dumps++ == 0) {
+					first_seq = last_seq;
+				}
+			}
+		}
+		events++;
+		used += size;
+	}
+	bt_say("bt: ROM RX events=%u vendor=%u qca-dump=%u first-seq=%u last-seq=%u unparsed=%u\n",
+	    events, vendors, dumps, first_seq, last_seq, have - used);
+}
+
 /* bt=2: the UART up and the ROM answering, at oversampling 16 (QUP 2.5 and later), else 32 */
 static bool
-rom_answers(void)
+rom_answers(bool before_wlan_firmware)
 {
-	static const uint32_t oversampling[2] = { 16, 32 };
-
-	for (unsigned i = 0; i < 2; i++) {
-		uint8_t ev[64];
-		uint32_t n;
-
-		if (!annibale_bt_uart_config(oversampling[i])) {
+	const unsigned last = before_wlan_firmware ? 2 : 1;
+	for (unsigned attempt = 0; attempt <= last; attempt++) {
+		if (attempt != 0 && before_wlan_firmware && !annibale_bt_uart_reset()) {
+			return false;
+		}
+		if (!annibale_bt_uart_config(attempt == last ? 32 : 16)) {
 			return false;
 		}
 		ms(50);
@@ -555,47 +595,37 @@ rom_answers(void)
 		if (rom_version("from ROM")) {
 			return true;
 		}
-		/* whether anything at all comes back: an HCI Reset is answered by any HCI controller */
-		n = hci_cmd(OP_RESET, NULL, 0, ev, sizeof(ev), 500);
-		if (n) {
-			annibale_bt_hex("HCI Reset answer", ev, n);
-		}
+		report_rom_events();
 		annibale_bt_uart_status("after no version");
 	}
 	bt_say("bt: stop: rom: no version answer at oversampling 16 or 32\n");
 	return false;
 }
 
-/*
- * Switch the HCI UART transport baud rate via Qualcomm vendor command 0xFC48.
- * Parameter is 1 byte: 0x0E for 3,000,000 baud (3 Mbaud), 0x00 for 115,200 baud.
- * The chip returns Command Complete at current baud, then switches its UART.
- * The host pauses 10 ms for line settle, then switches SE14 S6 RCG clock to 48 MHz (divider 1).
- */
-bool
-annibale_bt_hci_set_baudrate(uint32_t baud)
+/* WCN7850 changes speed after TX drains. Confirm the link with an EDL version request at the new rate. */
+static bool
+select_download_rate(void)
 {
-	uint8_t param = (baud == 3000000u) ? QCA_BAUDRATE_3000000 : QCA_BAUDRATE_115200;
-	uint8_t ev[32];
-	uint32_t n;
+	uint32_t baud = BT_BAUD;
+	uint8_t param = QCA_BAUDRATE_3000000;
 
-	bt_say("bt: baud transition: sending vendor command 0xFC48 (param %#x for %u baud)\n", param, baud);
-	n = hci_cmd(OP_QCA_SET_BAUDRATE, &param, 1, ev, sizeof(ev), 1000);
-	if (!hci_ok(ev, n, 7)) {
-		bt_say("bt: stop: 0xFC48 refused or timed out (%u bytes, status %#x)\n", n, n >= 7 ? ev[6] : 0xff);
-		if (n) {
-			annibale_bt_hex("0xFC48 answer", ev, n);
-		}
+	if (!PE_parse_boot_argn("bt_baud", &baud, sizeof(baud)) || baud != BT_BAUD_HIGH) {
+		return true;
+	}
+	uint32_t soc = chip.soc;
+	uint16_t rom = chip.rom;
+	annibale_bt_uart_flow_control(false);
+	bool sent = hci_send(OP_QCA_SET_BAUDRATE, &param, sizeof(param));
+	bool switched = false;
+	if (sent) {
+		ms(5);
+		switched = annibale_bt_uart_set_baud(baud);
+	}
+	annibale_bt_uart_flow_control(true);
+	if (!switched || !rom_version("at download rate") || soc != chip.soc || rom != chip.rom) {
+		bt_say("bt: stop: ROM did not confirm %u baud\n", baud);
 		return false;
 	}
-	bt_say("bt: chip accepted 0xFC48, settling before host UART switch\n");
-	ms(10);
-	if (!annibale_bt_uart_set_baud(baud)) {
-		bt_say("bt: stop: host UART baud switch to %u failed\n", baud);
-		return false;
-	}
-	ms(10);
-	bt_say("bt: baud transition to %u completed successfully\n", baud);
 	return true;
 }
 
@@ -607,12 +637,7 @@ bring_up(uint32_t steps)
 	uint32_t n, manufacturer = 0, devices;
 	static const uint8_t logging_off[2] = { 0x14, 0x00 };
 
-	if (!annibale_bt_uart_open() || steps < 2) {
-		bt_say("bt: end after step 1\n");
-		return;
-	}
-	if (!rom_answers() || steps < 3) {
-		bt_say("bt: end after step 2\n");
+	if (!select_download_rate()) {
 		return;
 	}
 	snprintf(patch, sizeof(patch), "hmtbtfw%02x.tlv", chip.rom_ver);
@@ -654,12 +679,7 @@ bring_up(uint32_t steps)
 	} else {
 		bt_say("bt: version: Read_Local_Version failed (%u bytes)\n", n);
 	}
-	{
-		uint32_t target_baud = 0;
-		if (PE_parse_boot_argn("bt_baud", &target_baud, sizeof(target_baud)) && target_baud == 3000000u) {
-			(void)annibale_bt_hci_set_baudrate(3000000u);
-		}
-	}
+
 	if (steps >= 4) {
 		annibale_bt_ios_serve(addr);
 		bt_say("bt: done: ROM %02x board %#x, %s + %s, address %02x:%02x:%02x:%02x:%02x:%02x, manufacturer %#x, "
@@ -686,7 +706,7 @@ bt_thread(void *parameter, __unused wait_result_t result)
 }
 
 void
-annibale_bt_start(void)
+annibale_bt_start(bool before_wlan_firmware)
 {
 	static int bt_started;
 	uint32_t steps = 0, bt_en = 0;
@@ -710,7 +730,19 @@ annibale_bt_start(void)
 		steps = 4;
 	}
 	bt_say("bt: start: steps 1 to %u on SE14\n", steps);
-	if (kernel_thread_start(bt_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
+	if (!annibale_bt_uart_open() || steps < 2 || !rom_answers(before_wlan_firmware) || steps < 3) {
+		if (steps >= 4) {
+			annibale_bt_ios_ended();
+		}
+		return;
+	}
+	kern_return_t error = kernel_thread_start(bt_thread, (void *)(uintptr_t)steps, &thread);
+	if (error == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else {
+		bt_say("bt: cannot start bring-up thread (%d)\n", error);
+		if (steps >= 4) {
+			annibale_bt_ios_ended();
+		}
 	}
 }
