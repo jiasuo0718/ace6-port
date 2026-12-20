@@ -1229,7 +1229,7 @@
  	hv_wdt_pet(NULL, NULL);
 --- a/iokit/Kernel/GenericARMPE.cpp
 +++ b/iokit/Kernel/GenericARMPE.cpp
-@@ -197,18 +197,6 @@
+@@ -198,19 +198,6 @@
  
  OSDefineMetaClassAndStructors(GenericARMPE, IODTPlatformExpert);
  
@@ -1245,11 +1245,12 @@
 -	}
 -	return this;
 -}
- 
+-
  /*
   * MobileGestalt's WifiAddress answer (libMobileGestalt, MGIOKitSupport.c) reads /chosen
-@@ -253,105 +241,7 @@
- 	OSSafeReleaseNULL(existing);
+  * mac-address-wifi0, then local-mac-address of a node named sdio, wlan or marconi-wifi, and
+@@ -283,107 +270,7 @@
+ 	OSSafeReleaseNULL(defaults);
  }
  
 -bool
@@ -1339,6 +1340,7 @@
 -
 -	publishWifiAddress();
 -	publishHapticsNode(provider);
+-	publishDefaultsNode(provider);
 -	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 -	registerService();
 -
@@ -1348,6 +1350,7 @@
 -	MiniIOMobileFramebufferStart(this);
 -	MiniAppleARMBacklightStart(this);
 -	MiniAppleKeyStoreStart();
+-	MiniAppleCredentialManagerStart();
 -	MiniIONetworkStackStart();
 -	return true;
 -}
@@ -1355,7 +1358,7 @@
  
  /*
   * The time of day. On hardware the calendar clock is synced from the PMIC RTC and persist
-@@ -421,7 +311,7 @@
+@@ -453,7 +340,7 @@
  const char *
  GenericARMPE::excludeList(void)
  {

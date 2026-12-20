@@ -273,7 +273,7 @@ jobs:
           ls -la out/ace6/mac-build/input26-g45/input26-service
           cd hackios-xnu-userland/userland/obj
           ls -la orientd bluetool libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib
-          shasum -a 256 ../../../../out/ace6/mac-build/input26-g45/input26-service orientd bluetool libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib
+          shasum -a 256 ../../../out/ace6/mac-build/input26-g45/input26-service orientd bluetool libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib
 
       - uses: actions/upload-artifact@v4
         with:

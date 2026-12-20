@@ -17,6 +17,7 @@ void MiniM2ScalerStart(IOService * provider);
 void MiniIOMobileFramebufferStart(IOService * provider);
 void MiniAppleARMBacklightStart(IOService * provider);
 void MiniAppleKeyStoreStart(void);
+void MiniAppleCredentialManagerStart(void);
 void MiniIONetworkStackStart(void);
 
 #ifndef PLQ_STEP2_MD0_PA
@@ -269,12 +270,14 @@ GenericARMPE::start(IOService *provider)
 
 	publishWifiAddress();
 	publishHapticsNode(provider);
+	publishDefaultsNode(provider);
 	registerService();
 	MiniIOSurfaceStart(this);
 	MiniM2ScalerStart(this);
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleARMBacklightStart(this);
 	MiniAppleKeyStoreStart();
+	MiniAppleCredentialManagerStart();
 	MiniIONetworkStackStart();
 	IOLog("PLQ110 platform: %u of %u processors running\n", processor_avail_count, count);
 	plq110_ramoops_mark(30u);
