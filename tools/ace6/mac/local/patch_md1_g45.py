@@ -85,8 +85,8 @@ INJECT_CONF = """\
 /annibale/lib/libannibale-camv57.dylib cameracaptured mediaserverd deferredmediad Camera camera_avtest audiomxd
 /annibale/lib/libannibale-sbmetal-experiment.dylib SpringBoard backboardd iconservicesagent MercuryPosterExtension
 /annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid
-/annibale/lib/libannibale-media.dylib cameracaptured mediaserverd deferredmediad videocodecd
-/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU airplayd mediaplaybackd replayd
+/annibale/lib/libannibale-media.dylib cameracaptured mediaserverd deferredmediad
+/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test airplayd mediaplaybackd replayd
 /annibale/lib/libannibale-app.dylib Calculator MobileNotes Reminders MobileCal Preferences MobileSMS systemstatusd Weather weatherd Maps geod MobileSafari com.apple.WebKit.Networking com.apple.WebKit.WebContent nsurlsessiond chronod
 /annibale/lib/libannibale-statusbar.dylib SpringBoard Preferences MobileSafari Weather MobileSMS MobileNotes MobileMail MobileCal Files
 """
