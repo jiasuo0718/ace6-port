@@ -717,8 +717,9 @@ adreno8_step_gx_power(void)
  *    speed 1 for 500 ms, or down to speed 3 after 500 ms when a higher speed is no longer needed;
  *  - a thermal limit moved a step at a time, as annibale_cpufreq.c does for the processors: one
  *    speed down each tick that a GPU sensor reads 90 C or more, one up every 2 ticks while all read
- *    under 85 C; at 95 C, or without a reading, speed 1 at once. Battery >= 42 C caps at step_floor
- *    (release < 40 C) and >= 45 C caps at speed 1 (release < 43 C). The limit goes under the floor.
+ *    under 85 C; at 95 C, or without a reading, speed 1 at once. Battery >= 42 C caps at
+ *    max(step_floor, speed 10, 832 MHz) (release < 40 C) and >= 45 C caps at speed 1
+ *    (release < 43 C). The limit goes under the floor.
  * A vote the GMU does not acknowledge ends the changes for the run.
  */
 #define SPEED_TICK_NS           100000000ull
@@ -731,6 +732,7 @@ adreno8_step_gx_power(void)
 #define SPEED_CUT_TENTHS        950
 #define SPEED_BATT_WARM_C       42
 #define SPEED_BATT_WARM_REL_C   40
+#define SPEED_BATT_WARM_FLOOR   10      /* 832 MHz: avoid 342 MHz warm-state GPU saturation */
 #define SPEED_BATT_HOT_C        45
 #define SPEED_BATT_HOT_REL_C    43
 #define SPEED_RISE_TICKS        2
@@ -755,7 +757,7 @@ adreno8_speed_tick(void)
 	extern bool annibale_perfctl_gpu_interactive_active(uint64_t now);
 	extern bool annibale_gpu_focal_active(uint64_t now);
 	uint64_t now = mach_absolute_time(), since, light, touched, touch_age, permille, busy_ns;
-	uint32_t want = adreno8_speed_now, msg[3], floor, step_floor, load_want;
+	uint32_t want = adreno8_speed_now, msg[3], floor, step_floor, batt_warm_floor, load_want;
 	int32_t tenths = 0;
 	bool touch_boost, interactive_boost;
 
@@ -795,6 +797,7 @@ adreno8_speed_tick(void)
 	}
 	floor = adreno8_speed_floor < 1 ? 1 : adreno8_speed_floor > adreno8_speed_asked ? adreno8_speed_asked : adreno8_speed_floor;
 	step_floor = MIN(MAX(floor, 3u), adreno8_speed_asked);
+	batt_warm_floor = MIN(MAX(step_floor, SPEED_BATT_WARM_FLOOR), adreno8_speed_asked);
 	{
 		int batt_c = annibale_battery_temperature();
 		uint8_t next = adreno8_speed_batt_state;
@@ -838,7 +841,7 @@ adreno8_speed_tick(void)
 		adreno8_speed_light_since = 0;
 	}
 	uint32_t batt_limit = adreno8_speed_batt_state == 2 ? 1u :
-	    adreno8_speed_batt_state == 1 ? step_floor : adreno8_speed_asked;
+	    adreno8_speed_batt_state == 1 ? batt_warm_floor : adreno8_speed_asked;
 	want = MIN(MAX(want, floor), MIN(adreno8_speed_limit, batt_limit));
 	if (want == adreno8_speed_now) {
 		return;
