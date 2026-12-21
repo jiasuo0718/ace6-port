@@ -130,6 +130,32 @@ mount_dir(const char *path)
 }
 
 /*
+ * Overlay our own copy of Apple's VirtualAudio graph configurations over the system
+ * directory. The file carries microphone routes with a 'fiid' property the port's dspg
+ * graphs do not define, making route activation throw and fall back to Null_Device.
+ * mount(2) on iOS refuses regular-file mount points (ENOTDIR), so we bind a whole
+ * directory staged on md1; as PID 1 init passes bindfs's entitlement check.
+ */
+static void
+bind_vad_overlay(void)
+{
+	const char *src = in_image("/lib/audio/VAD");
+	const char *dst = "/Library/Audio/Tunings/AID8023/VAD";
+	struct stat ss, ds;
+
+	if (lstat(src, &ss) != 0 || (ss.st_mode & S_IFMT) != S_IFDIR) {
+		return;
+	}
+	if (lstat(dst, &ds) != 0 || (ds.st_mode & S_IFMT) != S_IFDIR) {
+		printf("  vad overlay: %s is not a directory\n", dst);
+		return;
+	}
+	if (bind_dir(src, dst)) {
+		printf("  vad overlay: %s\n", dst);
+	}
+}
+
+/*
  * root_apfs=DEV mounts the read-only iOS volume and binds the boot image's launchd jobs, xpc
  * cache, HAL plug-ins and Metal bundle over its system paths. Staged applications get synthetic
  * names in /Applications before /private/var is mounted. No system-volume data is written.
@@ -1030,6 +1056,7 @@ main(int argc, char **argv, char **envp)
 	}
 	restore_var();
 	bind_weights();
+	bind_vad_overlay();
 	{
 		const char *selftest = boot_arg("init_selftest");
 		if (selftest != NULL && strcmp(selftest, "1") == 0) {

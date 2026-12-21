@@ -270,12 +270,25 @@ jobs:
             --target libannibale-oslog.dylib --target libannibale-oslogsb.dylib --target libannibale-xpcwatch.dylib \
             --target bindfile
 
+      - name: Build init with VAD directory overlay
+        run: |
+          cd hackios-xnu-userland/userland
+          chmod +x ../../hackios-xnu-kernel/xnu-deps/host/bin/xnu-clang
+          export PATH="$PWD/../../hackios-xnu-kernel/xnu-deps/host/bin:$PATH"
+          CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
+          $CC -Ilibmini -c libmini/mini.c -o obj/mini.o
+          $CC -c libmini/start.S -o obj/start.o
+          $CC -Ilibmini -Wl,-e,_start -Wl,-pagezero_size,0x100000000 -o obj/init.new src/boot/init.c obj/mini.o obj/start.o
+          mv obj/init.new obj/init
+          codesign --force --sign - obj/init
+          shasum -a 256 obj/init
+
       - name: Verify outputs
         run: |
           ls -la out/ace6/mac-build/input26-g45/input26-service
           cd hackios-xnu-userland/userland/obj
-          ls -la orientd bluetool bindfile libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
-          shasum -a 256 ../../../out/ace6/mac-build/input26-g45/input26-service orientd bluetool bindfile libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
+          ls -la orientd bluetool bindfile init libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
+          shasum -a 256 ../../../out/ace6/mac-build/input26-g45/input26-service orientd bluetool bindfile init libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
 
       - uses: actions/upload-artifact@v4
         with:
@@ -285,6 +298,7 @@ jobs:
             hackios-xnu-userland/userland/obj/orientd
             hackios-xnu-userland/userland/obj/bluetool
             hackios-xnu-userland/userland/obj/bindfile
+            hackios-xnu-userland/userland/obj/init
             hackios-xnu-userland/userland/obj/libannibale-sb26.dylib
             hackios-xnu-userland/userland/obj/libannibale-sbmetal-experiment.dylib
             hackios-xnu-userland/userland/obj/libannibale-media.dylib
