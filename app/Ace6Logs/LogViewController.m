@@ -324,7 +324,7 @@ static const NSUInteger kMaxDisplayLines = 6000;
 		}
 	}
 
-	UIScrollView *scroll = self.textView;
+	UITextView *scroll = self.textView;
 	CGPoint oldOffset = scroll.contentOffset;
 	CGSize oldSize = scroll.contentSize;
 	BOOL nearBottom = self.firstLoad || oldSize.height <= 0 || !preserveScroll ||

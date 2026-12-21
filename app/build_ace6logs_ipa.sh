@@ -15,7 +15,7 @@ xcrun --sdk iphoneos clang \
 	-arch arm64e -miphoneos-version-min=26.0 -isysroot "$SDK" \
 	-fobjc-arc -O2 -Wall -Wextra \
 	-framework UIKit -framework Foundation -lobjc \
-	"$SRC/main.m" "$SRC/AppDelegate.m" "$SRC/LogViewController.m" \
+	"$SRC/main.m" "$SRC/AppDelegate.m" "$SRC/SceneDelegate.m" "$SRC/LogViewController.m" \
 	-o "$APP/Ace6Logs"
 
 cp "$SRC/Info.plist" "$APP/Info.plist"
