@@ -266,14 +266,15 @@ jobs:
           python3 compile_targets.py --force \
             --target orientd --target bluetool \
             --target libannibale-sb26.dylib --target libannibale-sbmetal-experiment.dylib \
-            --target libannibale-media.dylib --target libannibale-vt.dylib
+            --target libannibale-media.dylib --target libannibale-vt.dylib \
+            --target libannibale-oslog.dylib --target libannibale-oslogsb.dylib --target libannibale-xpcwatch.dylib
 
       - name: Verify outputs
         run: |
           ls -la out/ace6/mac-build/input26-g45/input26-service
           cd hackios-xnu-userland/userland/obj
-          ls -la orientd bluetool libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib
-          shasum -a 256 ../../../out/ace6/mac-build/input26-g45/input26-service orientd bluetool libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib
+          ls -la orientd bluetool libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
+          shasum -a 256 ../../../out/ace6/mac-build/input26-g45/input26-service orientd bluetool libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
 
       - uses: actions/upload-artifact@v4
         with:
@@ -286,4 +287,7 @@ jobs:
             hackios-xnu-userland/userland/obj/libannibale-sbmetal-experiment.dylib
             hackios-xnu-userland/userland/obj/libannibale-media.dylib
             hackios-xnu-userland/userland/obj/libannibale-vt.dylib
+            hackios-xnu-userland/userland/obj/libannibale-oslog.dylib
+            hackios-xnu-userland/userland/obj/libannibale-oslogsb.dylib
+            hackios-xnu-userland/userland/obj/libannibale-xpcwatch.dylib
           if-no-files-found: error

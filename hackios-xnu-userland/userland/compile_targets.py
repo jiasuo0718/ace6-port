@@ -237,6 +237,27 @@ TARGETS = [
         "flags": ["-Os", "-fno-objc-arc", "-DANNIBALE_AVC", "-Wno-four-char-constants", "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "CoreGraphics", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox", "-framework", "IOSurface"],
     },
     {
+        "name": "libannibale-oslog.dylib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/libannibale-oslog.dylib",
+        "sources": ["src/inject/oslogwatch.c"],
+        "flags": ["-Os", "-fblocks", "-Wall", "-Wextra", "-Werror", "-DOSLOG_LINES=4000"],
+    },
+    {
+        "name": "libannibale-oslogsb.dylib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/libannibale-oslogsb.dylib",
+        "sources": ["src/inject/oslogwatch.c"],
+        "flags": ["-Os", "-fblocks", "-Wall", "-Wextra", "-Werror", "-DOSLOG_LINES=1500", "-DOSLOG_LEVEL=OS_LOG_TYPE_DEBUG", "-DOSLOG_MATCH=\"Volume|volume|HUD|hud|Ringer|ringer|Ringtone|ringtone|AudioHUD|SBVolume|AVSystemController\""],
+    },
+    {
+        "name": "libannibale-xpcwatch.dylib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/libannibale-xpcwatch.dylib",
+        "sources": ["src/inject/xpcwatch.c"],
+        "flags": ["-Os", "-Wall", "-Wextra", "-Werror"],
+    },
+    {
         "name": "video_decode_test",
         "type": "exe",
         "sources": ["src/tests/video_decode_test.m"],
