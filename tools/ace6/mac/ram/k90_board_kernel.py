@@ -561,12 +561,12 @@ mic_wcd939x_init(void)
 \t\t/* TX digital & SWR TX channel enable */
 \t\t{ 0x3120u, 0x02u }, { 0x3121u, 0x03u }, { 0x3122u, 0xe4u }, { 0x3123u, 0x0fu },
 \t\t{ 0x3127u, 0x01u }, { 0x3128u, 0x20u },
-\t\t/* Slave SCP clock base (19.2 MHz) and bus clock scale (div4) */
-\t\t{ 0x004du, 0x01u }, { 0x0062u, 0x03u },
-\t\t/* WCD939x Slave DP1 (ADC1->SWR_MIC4), bank 0 only (no bank switch) */
-\t\t{ 0x0102u, 0x00u }, { 0x0120u, 0x01u }, { 0x0122u, 0x01u },
-\t\t{ 0x0123u, 0x00u }, { 0x0124u, 0x00u }, { 0x0125u, 0x00u },
-\t\t{ 0x0128u, 0x01u },
+\t\t/* Slave SCP clock base (19.2 MHz), bus clock scale (div4) and 9.6 MHz SWR clock */
+\t\t{ 0x004du, 0x01u }, { 0x0062u, 0x03u }, { 0x0072u, 0x03u },
+\t\t{ 0x00e0u, 0x01u }, { 0x00f0u, 0x01u }, { 0x3405u, 0x00u },
+\t\t/* WCD939x slave port 1 (ADC1->SWR_MIC4) is configured in the
+\t\t * inactive bank below, then activated with a SoundWire bank switch. */
+\t\t{ 0x0102u, 0x00u },
 \t};
 \t/* Vendor init: analog bias enable + precharge pulse, then normal enable */
 \tmic_swr_wr(dev, 0x3000u, 0x00u, 0u);
@@ -577,38 +577,89 @@ mic_wcd939x_init(void)
 \t\tmic_swr_wr(dev, wcd_seq[i].reg, wcd_seq[i].val, 0u);
 \t}
 
-\t/* VA_SWRM Master port 2 (SWRM_TX1_CH1) for ADC1/SWR_MIC4, bank 0 only.
-\t * Stock swr-port-mapping maps master port 2 -> ch types 46..49; the old
-\t * DP3/DP4 writes landed on port 3/4, which the TX macro never reads.
+\t/* Program the inactive SoundWire bank, then switch both the master and the
+\t * WCD939x slave to it. SoundWire port-config registers are banked and the
+\t * WCD939x only latches the inactive bank, so v16/v17 writing bank 0 without
+\t * a bank switch never armed the ADC1 capture port. */
+\tuint32_t mst_st = va_swrm_regs[0x104c / 4];
+\tuint32_t bank = (mst_st & 1u) ? 0u : 1u;
+\tuint16_t sl_base = (uint16_t)(0x0120u + 0x10u * bank);
+\tuint32_t mst_off = 0x1224u + 0x40u * bank;
+\tmic_swr_wr(dev, (uint16_t)(0x00e0u + 0x10u * bank), 0x01u, 0u);
+\tmic_swr_wr(dev, (uint16_t)(sl_base + 0x00u), 0x01u, 0u); /* channel enable mask 1 */
+\tmic_swr_wr(dev, (uint16_t)(sl_base + 0x02u), 0x01u, 0u); /* sample interval 1 */
+\tmic_swr_wr(dev, (uint16_t)(sl_base + 0x03u), 0x00u, 0u);
+\tmic_swr_wr(dev, (uint16_t)(sl_base + 0x04u), 0x00u, 0u);
+\tmic_swr_wr(dev, (uint16_t)(sl_base + 0x05u), 0x00u, 0u);
+\tmic_swr_wr(dev, (uint16_t)(sl_base + 0x08u), 0x01u, 0u); /* lane ctrl 1 (UC0) */
+
+\t/* VA_SWRM Master port 2 (SWRM_TX1_CH1) for ADC1/SWR_MIC4 in target bank.
+\t * Stock swr-port-mapping maps master port 2 -> ch types 46..49.
 \t * Layout is the SoundWire v2.0 qcom layout (port1 base 0x1124). */
-\tva_swrm_regs[0x1224 / 4] = 0x01000001u; /* PORT_CTRL: ch mask 1, off1/2 0, si 1 */
-\tva_swrm_regs[0x123c / 4] = 0x00u;       /* SAMPLECTRL2: si high byte */
-\tva_swrm_regs[0x1228 / 4] = 0x01u;       /* PORT_CTRL_2: lane ctrl 1 (UC0 DP1) */
-\tva_swrm_regs[0x1234 / 4] = 0xf0u;       /* HCTRL default */
-\t/* Keep the other master DPs off so only port 2 is active. */
-\tva_swrm_regs[0x1324 / 4] = 0x00u;
-\tva_swrm_regs[0x1328 / 4] = 0x00u;
-\tva_swrm_regs[0x1424 / 4] = 0x00u;
-\tva_swrm_regs[0x1428 / 4] = 0x00u;
+\tva_swrm_regs[mst_off / 4] = 0x01000001u; /* PORT_CTRL: ch mask 1, off1/2 0, si 1 */
+\tva_swrm_regs[(mst_off + 4u) / 4] = 0x00u; /* SAMPLECTRL2: si high byte */
+\tva_swrm_regs[(mst_off + 8u) / 4] = 0x01u; /* PORT_CTRL_2: lane ctrl 1 (UC0 DP1) */
+\tva_swrm_regs[(mst_off + 0x10u) / 4] = 0xf0u; /* HCTRL default */
+\t/* Keep the other master DPs off in the target bank. */
+\tuint32_t dp3 = 0x1324u + 0x40u * bank, dp4 = 0x1424u + 0x40u * bank;
+\tva_swrm_regs[dp3 / 4] = 0x00u; va_swrm_regs[(dp3 + 4u) / 4] = 0x00u;
+\tva_swrm_regs[dp4 / 4] = 0x00u; va_swrm_regs[(dp4 + 4u) / 4] = 0x00u;
+\t/* Master frame shape 50 rows x 16 cols for the target bank, then broadcast
+\t * SCP_FRAME_CTRL_BANK(target) = 0x0F to switch all slaves and the master. */
+\tuint32_t fc_reg = 0x101cu + 0x40u * bank;
+\tva_swrm_regs[fc_reg / 4] = (va_swrm_regs[fc_reg / 4] & ~0xffu) | 0x0fu;
 \t__builtin_arm_dsb(0xf);
-\tdelay_for_interval(10, NSEC_PER_MSEC);
+\tmic_swr_wr(0x0fu, (uint16_t)(0x0060u + 0x10u * bank), 0x0fu, 0x0fu);
+\tdelay_for_interval(20, NSEC_PER_MSEC);
 
 \tuint8_t v_scp = 0, v_dp1 = 0, v_si = 0, v_ln = 0, v_3127 = 0, v_3417 = 0;
 \t(void)mic_swr_rd(dev, 0x0044u, &v_scp);
-\t(void)mic_swr_rd(dev, 0x0120u, &v_dp1);
-\t(void)mic_swr_rd(dev, 0x0122u, &v_si);
-\t(void)mic_swr_rd(dev, 0x0128u, &v_ln);
+\t(void)mic_swr_rd(dev, sl_base, &v_dp1);
+\t(void)mic_swr_rd(dev, (uint16_t)(sl_base + 0x02u), &v_si);
+\t(void)mic_swr_rd(dev, (uint16_t)(sl_base + 0x08u), &v_ln);
 \t(void)mic_swr_rd(dev, 0x3127u, &v_3127);
 \t(void)mic_swr_rd(dev, 0x3417u, &v_3417);
-\tsay("WCD939x readback: mst=%#x mport2=%#x/%#x/%#x scp=%#x dp1=%#x si=%#x ln=%#x 3127=%#x 3417=%#x\\n",
-\t    va_swrm_regs[0x104c / 4], va_swrm_regs[0x1224 / 4], va_swrm_regs[0x1228 / 4],
-\t    va_swrm_regs[0x1234 / 4], v_scp, v_dp1, v_si, v_ln, v_3127, v_3417);
+\tsay("WCD939x readback: mst=%#x bank=%u mst_bank=%u mport2=%#x/%#x/%#x scp=%#x dp1=%#x si=%#x ln=%#x 3127=%#x 3417=%#x\\n",
+\t    va_swrm_regs[0x104c / 4], bank, va_swrm_regs[0x104c / 4] & 1u,
+\t    va_swrm_regs[mst_off / 4], va_swrm_regs[(mst_off + 8u) / 4],
+\t    va_swrm_regs[(mst_off + 0x10u) / 4], v_scp, v_dp1, v_si, v_ln, v_3127, v_3417);
+}
+
+static void
+mic_dump_swr(void)
+{
+\tif (va_swrm_regs == NULL || va_swrm_wcd_dev == 0) {
+\t\treturn;
+\t}
+\tuint8_t dev = va_swrm_wcd_dev;
+\tuint8_t scp = 0, b0_en = 0, b0_si = 0, b0_ln = 0;
+\tuint8_t b1_en = 0, b1_si = 0, b1_ln = 0, b1_ckd = 0, b1_scl = 0;
+\t(void)mic_swr_rd(dev, 0x0044u, &scp);
+\t(void)mic_swr_rd(dev, 0x0120u, &b0_en);
+\t(void)mic_swr_rd(dev, 0x0122u, &b0_si);
+\t(void)mic_swr_rd(dev, 0x0128u, &b0_ln);
+\t(void)mic_swr_rd(dev, 0x0130u, &b1_en);
+\t(void)mic_swr_rd(dev, 0x0132u, &b1_si);
+\t(void)mic_swr_rd(dev, 0x0138u, &b1_ln);
+\t(void)mic_swr_rd(dev, 0x00f0u, &b1_ckd);
+\t(void)mic_swr_rd(dev, 0x0072u, &b1_scl);
+\tsay("SWR live: mst_st=%#x f0=%#x f1=%#x p2 b0=%#x/%#x/%#x b1=%#x/%#x/%#x | slv scp=%#x b0=%#x/%#x/%#x b1=%#x/%#x/%#x ckd=%#x scl=%#x\\n",
+\t    va_swrm_regs[0x104c / 4], va_swrm_regs[0x101c / 4], va_swrm_regs[0x105c / 4],
+\t    va_swrm_regs[0x1224 / 4], va_swrm_regs[0x1228 / 4], va_swrm_regs[0x1234 / 4],
+\t    va_swrm_regs[0x1264 / 4], va_swrm_regs[0x1268 / 4], va_swrm_regs[0x1274 / 4],
+\t    scp, b0_en, b0_si, b0_ln, b1_en, b1_si, b1_ln, b1_ckd, b1_scl);
 }
 """
         mic_src = resident.one(
             mic_src,
             'static void mic_dump_regs(void);',
             'static void mic_dump_regs(void);\n' + wcd_helpers,
+        )
+        mic_src = resident.one(
+            mic_src,
+            '\tsay("VA swr-mic ctl: %#x %#x %#x\\n", r[0x0d0 / 4], r[0x0d4 / 4], r[0x0d8 / 4]);\n}',
+            '\tsay("VA swr-mic ctl: %#x %#x %#x\\n", r[0x0d0 / 4], r[0x0d4 / 4], r[0x0d8 / 4]);\n'
+            '\tmic_dump_swr();\n}',
         )
         mic_src = resident.one(
             mic_src,
@@ -648,8 +699,8 @@ mic_wcd939x_init(void)
             '\tif (swr && is_tx) {\n'
             '\t\tregs[0x0008 / 4] |= 1u;               /* CDC_TX_SWR_CLK_EN: TX_SWR_CLK supply */\n'
             '\t\tuint32_t cfg0 = regs[(tx + 4) / 4];\n'
-            '\t\tcfg0 &= ~((1u << 7) | (3u << 5));      /* SWR_MIC: bit7=0, HPF 150Hz */\n'
-            '\t\tcfg0 |= 2u << 5;\n'
+            '\t\tcfg0 &= ~((1u << 7) | (3u << 5) | (3u << 1));\n'
+            '\t\tcfg0 |= (2u << 5) | (1u << 1);        /* SWR_MIC: bit7=0, HPF 150Hz, ADC_LP */\n'
             '\t\tregs[(tx + 4) / 4] = cfg0;            /* keep reset bit4 */\n'
             '\t\tregs[(tx + 8) / 4] = 0x0bu;\n'
             '\t} else {\n'
@@ -675,6 +726,20 @@ mic_wcd939x_init(void)
             '\t\t    tregs[0x048c / 4]);\n'
             '\t}\n'
             '}',
+        )
+        mic_src = resident.one(
+            mic_src,
+            '\t\ttregs[0x0000 / 4] |= 1u; /* MCLK_EN */',
+            '\t\ttregs[0x0090 / 4] |= 1u; /* FREQ_MCLK: 9.6 MHz */\n'
+            '\t\ttregs[0x0008 / 4] |= 2u; /* SWR reset pulse */\n'
+            '\t\tdelay_for_interval(1, NSEC_PER_MSEC);\n'
+            '\t\ttregs[0x0008 / 4] |= 1u; /* SWR_CLK_EN */\n'
+            '\t\tdelay_for_interval(1, NSEC_PER_MSEC);\n'
+            '\t\ttregs[0x0008 / 4] &= ~2u;\n'
+            '\t\ttregs[0x00d0 / 4] = 0u; /* SWR_AMIC0_CTL */\n'
+            '\t\ttregs[0x00d4 / 4] = 0u; /* SWR_AMIC1_CTL */\n'
+            '\t\ttregs[0x042c / 4] = (tregs[0x042c / 4] & ~0x3fu) | 0x0au; /* TX0_PATH_SEC7 */\n'
+            '\t\ttregs[0x0000 / 4] |= 1u; /* MCLK_EN */',
         )
         mic_src = resident.one(
             mic_src,
