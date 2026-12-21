@@ -27,9 +27,7 @@ ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 B=$ROOT/xnu-deps/build/ath12k
 W=$ROOT/wifi/lx
 ATH=drivers/net/wireless/ath
-export LC_COLLATE=C
-ath_patches=("$W"/ath12k/patches/0*.patch)
-ATH_PATCHES=$(shasum -a 256 "${ath_patches[@]}" | cut -d' ' -f1 | shasum -a 256 | cut -d' ' -f1)
+ATH_PATCHES=$(shasum -a 256 < "$W/ath12k/patches/0001-serialize-scan-timeout.patch" | cut -d' ' -f1)
 ATH_RELEASE="$VERSION $SHA256 $ATH_PATCHES"
 mkdir -p "$B"
 cd "$B"
@@ -47,31 +45,10 @@ if [ "$(cat src/.release 2>/dev/null)" != "$ATH_RELEASE" ]; then
 	done
 	mkdir src
 	mv unpacked/$ATH/ath12k src/ath12k
-	for p in "${ath_patches[@]}"; do
-		patch -s --fuzz=0 --no-backup-if-mismatch -d src/ath12k -p1 < "$p"
-	done
+	patch -s --fuzz=0 --no-backup-if-mismatch -d src/ath12k -p1 < "$W/ath12k/patches/0001-serialize-scan-timeout.patch"
 	rm -rf unpacked
 	echo "$ATH_RELEASE" > src/.release
 fi
-# UniXNU/Ath12kWifi (BSD-2-Clause-Patent): use the freestanding protocol
-# sources, not its mac80211, WMI hooks or board runtime.
-AWDL_REV=1846d2db2bc0adba9ce5a3de7283a958544ef94c
-AWDL=awdl/$AWDL_REV
-mkdir -p "$AWDL"
-awdl_source() {
-	local file=$AWDL/${1##*/} sha=$2
-	if [ ! -f "$file" ]; then
-		curl -fsSL --retry 2 -o "$file.part" "https://raw.githubusercontent.com/UniXNU/Ath12kWifi/$AWDL_REV/$1"
-		echo "$sha  $file.part" | shasum -a 256 -c --quiet
-		mv "$file.part" "$file"
-	else
-		echo "$sha  $file" | shasum -a 256 -c --quiet
-	fi
-}
-awdl_source include/nw_awdl_proto.h b26a394aa2b3f209b13911eb93d5e63148d413d7485cdf57605749b5b22e0c73
-awdl_source include/nw_p2p_awdl.h 665cde5573970d756e143fabcdbd49b4b447e4a9adf4397594377f2d80918558
-awdl_source src/nw_awdl_proto.c 51c8701cbdfbaa05423f64bd60603401e34f7e4c4c309fddbb7c597b256a9b53
-awdl_source src/nw_p2p_awdl.c ffb8dd54c2bc42d7b46e3af9d5731ab82b65c4be2c910a9382c13c0eb4148d10
 [ "$1" = fetch ] && { echo "mk-ath12k.sh: ath12k of Linux $VERSION: $B/src/ath12k"; exit 0; }
 
 # --- FreeBSD's LinuxKPI and the kernel headers under it, with our patches on top
@@ -139,7 +116,7 @@ DFLAGS="-Isrc/ath12k -Isrc -include $W/include/lx_prelude.h -include $W/ath12k/l
 	-DLX_ANNIBALE_LX_H=\"$K/annibale_lx.h\" -DLX_ANNIBALE_QMI_H=\"$K/annibale_qmi.h\""
 # Timestamp-based incremental skip: if out/ath12k.o exists and is newer than all inputs, return early
 if [ -f out/ath12k.o ] && [ -d "$W" ] && [ -d src/ath12k ]; then
-	if [ -z "$(find "$ROOT/tools/mk-ath12k.sh" "$W" src/ath12k "$AWDL" "$K" -newer out/ath12k.o 2>/dev/null | head -1)" ]; then
+	if [ -z "$(find "$ROOT/tools/mk-ath12k.sh" "$W" src/ath12k "$K" -newer out/ath12k.o 2>/dev/null | head -1)" ]; then
 		echo "mk-ath12k.sh: out/ath12k.o is up to date"
 		exit 0
 	fi
@@ -174,11 +151,7 @@ done
 for f in "$W"/src/*.c "$W"/ath12k/*.c; do
 	o=obj/$(basename "$(dirname "$f")")_$(basename "$f" .c).o
 	OBJECTS="$OBJECTS $o"
-	run_compile "$f" $o $DFLAGS -I$W/src -I$AWDL
-done
-for f in nw_awdl_proto nw_p2p_awdl; do
-	OBJECTS="$OBJECTS obj/$f.o"
-	run_compile "$AWDL/$f.c" "obj/$f.o" $DFLAGS -I$W/awdl
+	run_compile "$f" $o $DFLAGS -I$W/src
 done
 wait
 bad=
