@@ -593,7 +593,7 @@ mic_wcd939x_init(void)
 \tmic_swr_wr(dev, (uint16_t)(sl_base + 0x04u), 0x00u, 0u);
 \tmic_swr_wr(dev, (uint16_t)(sl_base + 0x05u), 0x00u, 0u);
 \tmic_swr_wr(dev, (uint16_t)(sl_base + 0x08u), 0x02u, 0u); /* lane ctrl 2 (lane 1) */
-\tmic_swr_wr(dev, 0x0103u, 0x0fu, 0u); /* BlockCtrl1: 16-bit word length-1 */
+\tmic_swr_wr(dev, 0x0103u, 0x00u, 0u); /* BlockCtrl1: WCD939x SoundWire uses bps=1 / one-bit PDM word */
 
 \t/* VA_SWRM Master port 2 (SWRM_TX1_CH1) for ADC1/SWR_MIC4 in target bank.
 \t * Stock swr2 DTS: port2 sinterval-low=1, offset1=0, lane-control=2.
@@ -602,7 +602,7 @@ mic_wcd939x_init(void)
 \tva_swrm_regs[(mst_off + 4u) / 4] = 0x02u; /* PORT_CTRL_2: lane ctrl 2 (UC1) */
 \tva_swrm_regs[(mst_off + 0x10u) / 4] = 0xf0u; /* HCTRL default */
 \tva_swrm_regs[(mst_off + 0x18u) / 4] = 0x00u; /* SAMPLECTRL2: si high byte */
-\tva_swrm_regs[0x122c / 4] = 0x0fu; /* PORT2 BLOCK_CTRL_1: 16-bit word length-1 */
+\tva_swrm_regs[0x122c / 4] = 0x00u; /* PORT2 BLOCK_CTRL_1: WCD939x bps=1 word length-1 */
 \t/* Keep the other master DPs off in the target bank. */
 \tuint32_t dp3 = 0x1324u + 0x40u * bank, dp4 = 0x1424u + 0x40u * bank;
 \tva_swrm_regs[dp3 / 4] = 0x00u; va_swrm_regs[(dp3 + 4u) / 4] = 0x00u;
@@ -709,6 +709,10 @@ mic_dump_swr(void)
             '\t\tcfg0 |= (2u << 5) | (1u << 1);        /* SWR_MIC: bit7=0, HPF 150Hz, ADC_LP */\n'
             '\t\tregs[(tx + 4) / 4] = cfg0;            /* keep reset bit4 */\n'
             '\t\tregs[(tx + 8) / 4] = 0x0bu;\n'
+            '\t\tif (sel >= 5u) {\n'
+            '\t\t\tuint32_t sd_ctl = 0x00c0u + ((sel - 5u) / 2u) * 4u;\n'
+            '\t\t\tregs[sd_ctl / 4] &= ~0x0eu; /* SWR_DMICn_CTL: mainline DIV2 default */\n'
+            '\t\t}\n'
             '\t} else {\n'
             '\t\tregs[(tx + 4) / 4] = (1u << 7) | (2u << 5); /* DMIC select, 150 Hz HPF */\n'
             '\t}\n'
