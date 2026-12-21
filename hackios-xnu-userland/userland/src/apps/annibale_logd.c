@@ -17,6 +17,7 @@
  * Started from /annibale/etc/rc.jobs as root, next to annsh.
  */
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -45,7 +46,7 @@
 #define BOOT_COUNT_FILE  LOG_DIR "/boot-count"
 #define PANIC_LOG        "/private/var/db/panic.log"
 #define SAVE_INTERVAL    30
-#define DIAG_INTERVAL    120
+#define DIAG_INTERVAL    30
 #define KEEP_BYTES       (512 * 1024)
 #define DIAG_MAX_BYTES   (4 * 1024 * 1024 - 8192)
 #define DIAG_CRASH_FILES 3
@@ -66,6 +67,7 @@ static int diag_initialized;
 static int diag_ok;
 static int diag_fail_reported;
 static size_t diag_saved_bytes;
+static time_t last_diag_save;
 static unsigned boot_count;
 static size_t prev_panic_bytes;
 static int collected_crash_files;
@@ -433,15 +435,89 @@ has_crash_suffix(const char *name)
 struct crash_file {
 	char path[512];
 	char name[128];
+	time_t stamp;
 	time_t mtime;
 	off_t size;
 };
+
+/* Pull YYYY-MM-DD-HHMMSS (or separated time fields) out of iOS crash file names. */
+static time_t
+crash_name_time(const char *name)
+{
+	const char *p = name;
+
+	while (p[0] != '\0' && p[1] != '\0' && p[2] != '\0' && p[3] != '\0' && p[4] != '\0') {
+		if (isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1]) &&
+		    isdigit((unsigned char)p[2]) && isdigit((unsigned char)p[3]) && p[4] == '-' &&
+		    isdigit((unsigned char)p[5]) && isdigit((unsigned char)p[6]) && p[7] == '-' &&
+		    isdigit((unsigned char)p[8]) && isdigit((unsigned char)p[9])) {
+			int year = (p[0] - '0') * 1000 + (p[1] - '0') * 100 + (p[2] - '0') * 10 + (p[3] - '0');
+			int mon = (p[5] - '0') * 10 + (p[6] - '0');
+			int mday = (p[8] - '0') * 10 + (p[9] - '0');
+			int vals[3] = { -1, -1, -1 };
+			int got = 0;
+			const char *q = p + 10;
+			while (*q != '\0' && !isdigit((unsigned char)*q)) {
+				q++;
+			}
+			if (year >= 2000 && year < 2100 && mon >= 1 && mon <= 12 &&
+			    mday >= 1 && mday <= 31) {
+				/* A single 6-digit HHMMSS run or up to three 2-digit runs. */
+				const char *run = q;
+				while (isdigit((unsigned char)*run)) {
+					run++;
+				}
+				if (run - q >= 6) {
+					vals[0] = (q[0] - '0') * 10 + (q[1] - '0');
+					vals[1] = (q[2] - '0') * 10 + (q[3] - '0');
+					vals[2] = (q[4] - '0') * 10 + (q[5] - '0');
+				} else {
+					while (got < 3 && *q != '\0') {
+						if (isdigit((unsigned char)q[0]) && isdigit((unsigned char)q[1])) {
+							vals[got++] = (q[0] - '0') * 10 + (q[1] - '0');
+							q += 2;
+							while (*q != '\0' && !isdigit((unsigned char)*q)) {
+								q++;
+							}
+						} else {
+							break;
+						}
+					}
+				}
+				if (vals[0] >= 0 && vals[0] < 24 && vals[1] >= 0 && vals[1] < 60 &&
+				    vals[2] >= 0 && vals[2] < 60) {
+					struct tm tm;
+					memset(&tm, 0, sizeof(tm));
+					tm.tm_year = year - 1900;
+					tm.tm_mon = mon - 1;
+					tm.tm_mday = mday;
+					tm.tm_hour = vals[0];
+					tm.tm_min = vals[1];
+					tm.tm_sec = vals[2];
+					tm.tm_isdst = -1;
+					time_t t = mktime(&tm);
+					if (t != (time_t)-1) {
+						return t;
+					}
+				}
+			}
+		}
+		p++;
+	}
+	return 0;
+}
 
 static int
 crash_compare(const void *a, const void *b)
 {
 	const struct crash_file *ca = a, *cb = b;
 
+	if (ca->stamp != 0 && cb->stamp != 0 && ca->stamp != cb->stamp) {
+		return ca->stamp < cb->stamp ? 1 : -1;
+	}
+	if ((ca->stamp != 0) != (cb->stamp != 0)) {
+		return ca->stamp != 0 ? -1 : 1;
+	}
 	if (ca->mtime < cb->mtime) {
 		return 1;
 	}
@@ -484,6 +560,7 @@ collect_crashes(struct crash_file *out, int cap)
 				continue;
 			}
 			strlcpy(cf->name, de->d_name, sizeof(cf->name));
+			cf->stamp = crash_name_time(cf->name);
 			cf->mtime = st.st_mtime;
 			cf->size = st.st_size;
 			count++;
@@ -567,6 +644,7 @@ save_diag(void)
 	int error;
 
 	memset(&tb, 0, sizeof(tb));
+	last_diag_save = time(NULL);
 	if (sysctl_get("kern.annibale.log", &klog, &klog_len) != 0) {
 		return;
 	}
@@ -803,6 +881,9 @@ handle_request(int fd, const char *method, const char *path)
 		return;
 	}
 	if (strcmp(path, "/diag") == 0) {
+		if (last_diag_save == 0 || time(NULL) - last_diag_save >= 5) {
+			save_diag();
+		}
 		if (sysctl_get("kern.annibale.diag_log", &log, &len) != 0 || len == 0) {
 			send_text(fd, 404, "Not Found", "还没有持久化的诊断包。\n");
 			return;

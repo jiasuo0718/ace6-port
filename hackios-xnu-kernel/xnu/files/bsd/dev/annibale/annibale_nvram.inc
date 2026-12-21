@@ -215,7 +215,7 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, panic_log, CTLTYPE_OPAQUE | CTLFLAG_RW | C
 #define NVRAM_DIAG_MAX_PAYLOAD   (NVRAM_DIAG_SLOT_SIZE - NVRAM_DIAG_BLOCK_SIZE)
 #define NVRAM_DIAG_MAGIC         0x31474944U /* "DIG1" */
 #define NVRAM_DIAG_INDEX_MAGIC   0x58444944U /* "DIDX" */
-#define NVRAM_DIAG_VERSION       1U
+#define NVRAM_DIAG_VERSION       2U
 
 struct nvram_diag_head {
 	uint32_t magic;
@@ -226,8 +226,9 @@ struct nvram_diag_head {
 	uint64_t saved_sec;
 	uint64_t uptime_ns;
 	uint32_t flags;
+	uint32_t boot_id;       /* bundle boot_count: same boot overwrites its slot in place */
 	uint32_t head_crc;
-	uint8_t  reserved[16];
+	uint8_t  reserved[12];
 };
 _Static_assert(sizeof(struct nvram_diag_head) == 64, "struct nvram_diag_head");
 
@@ -299,6 +300,34 @@ nvram_diag_read_index(uint32_t part, struct nvram_diag_index *idx)
 	    idx->latest_slot >= NVRAM_DIAG_SLOTS ||
 	    idx->head_crc != crc32(0, idx, offsetof(struct nvram_diag_index, head_crc))) {
 		return ENOENT;
+	}
+	return 0;
+}
+
+/*
+ * The bundle's boot_count (first line group of annibale_logd's text snapshot). Keeping the
+ * current boot's snapshots in one slot preserves the previous boot's final snapshot in the
+ * other slot for Android export instead of rotating it away after 120 seconds.
+ */
+static uint32_t
+nvram_diag_boot_id(const uint8_t *buf, size_t len)
+{
+	static const char key[] = "boot_count: ";
+	size_t scan = len < 512 ? len : 512;
+
+	if (scan < sizeof(key) - 1) {
+		return 0;
+	}
+	for (size_t i = 0; i + sizeof(key) - 1 <= scan; i++) {
+		if (memcmp(buf + i, key, sizeof(key) - 1) == 0) {
+			uint32_t v = 0;
+			size_t j = i + sizeof(key) - 1;
+			while (j < scan && buf[j] >= '0' && buf[j] <= '9') {
+				v = v * 10u + (uint32_t)(buf[j] - '0');
+				j++;
+			}
+			return v;
+		}
 	}
 	return 0;
 }
@@ -402,24 +431,51 @@ sysctl_var_diag_log SYSCTL_HANDLER_ARGS
 	memset(&h, 0, sizeof(h));
 	memset(&idx, 0, sizeof(idx));
 	seq = 0;
+	uint32_t new_boot = nvram_diag_boot_id(buf, len);
+	bool same_boot = false;
+	struct nvram_diag_head prev_h;
+	memset(&prev_h, 0, sizeof(prev_h));
 	if (nvram_diag_read_index(part, &idx) == 0) {
 		seq = idx.seq;
-		target = idx.latest_slot ^ 1U;
+		target = idx.latest_slot;
+		if (nvram_diag_read_head(part, target, &prev_h) == 0 &&
+		    new_boot != 0 && prev_h.boot_id == new_boot) {
+			same_boot = true;
+		} else {
+			target ^= 1U;
+		}
 	} else {
-		/* No valid index: pick the oldest valid slot so the newest survives. */
-		target = 0;
+		/* No valid index: prefer the matching boot slot, else rotate past the newest. */
+		bool any = false;
+		unsigned newest_slot = 0;
+		uint64_t newest_seq = 0;
 		for (slot = 0; slot < NVRAM_DIAG_SLOTS; slot++) {
 			struct nvram_diag_head t;
 			if (nvram_diag_read_head(part, slot, &t) == 0) {
-				if (t.seq >= seq) {
-					seq = t.seq;
-					target = (slot + 1U) % NVRAM_DIAG_SLOTS;
+				if (!any || t.seq >= newest_seq) {
+					any = true;
+					newest_seq = t.seq;
+					newest_slot = slot;
 				}
 			}
 		}
+		if (any) {
+			seq = newest_seq;
+			if (new_boot != 0 && nvram_diag_read_head(part, newest_slot, &prev_h) == 0 &&
+			    prev_h.boot_id == new_boot) {
+				target = newest_slot;
+				same_boot = true;
+			} else {
+				target = (newest_slot + 1U) % NVRAM_DIAG_SLOTS;
+			}
+		} else {
+			target = 0;
+		}
 	}
+	(void)same_boot;
 	h.magic = NVRAM_DIAG_MAGIC;
 	h.version = NVRAM_DIAG_VERSION;
+	h.boot_id = new_boot;
 	h.payload_bytes = (uint32_t)len;
 	h.payload_crc = crc32(0, buf, (uint32_t)len);
 	h.seq = seq + 1;

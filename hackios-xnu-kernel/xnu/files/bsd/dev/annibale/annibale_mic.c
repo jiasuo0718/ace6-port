@@ -573,11 +573,15 @@ mic_swr_master_on(void)
 	s[0x0008 / 4] = 1u; /* COMP_SW_RESET */
 	s[0x0008 / 4] = 1u;
 	bool v2 = ver >= 0x02000000u;
-	uint32_t frame = (1u << 3) | 0u | ((48u - 1u) << 16); /* 9.6MHz*2/(50*2*4kHz)-1 */
+	/* SWRM v2 on SM8750: 50 rows x 16 columns (row index 1, col index 7).
+	 * The old 0x002f0008 value put garbage in the row field and selected 2
+	 * columns, which kept WCD939x from syncing/enumerating on the bus. */
+	uint32_t frame = v2 ? ((1u << 3) | 7u) : ((1u << 3) | 7u);
 	s[0x101c / 4] = frame;               /* MCP_FRAME_CTRL_BANK0 */
+	say("VA SWR frame ctrl %#x (%u rows x %u cols)\n", s[0x101c / 4], 50u, 16u);
 	s[0x0500 / 4] = 1u;                  /* ENUMERATOR_CFG: auto */
 	s[0x1048 / 4] = (s[0x1048 / 4] & ~0x3e0000u) | (0x1fu << 17); /* MCP_CFG pings */
-	s[0x0314 / 4] = 3u;                  /* CMD_FIFO_CFG retries */
+	s[0x0314 / 4] = 7u | 0x80000000u;    /* CMD_FIFO_CFG retries + continue on ignore */
 	if (v2) {
 		s[0x0018 / 4] = 1u;            /* LINK_MANAGER_EE = CPU1 */
 		s[0x5060 / 4] = 1u;            /* V2_0_CLK_CTRL: CLK_START */
@@ -588,21 +592,25 @@ mic_swr_master_on(void)
 	s[0x0004 / 4] = 2u;                  /* COMP_CFG: irq pulse */
 	if (v2) {
 		s[0x5008 / 4] = 0xffffffffu;   /* V2_0_INTERRUPT_CLEAR */
-		s[0x5004 / 4] = 0x1fdfdu;      /* V2_0_INTERRUPT_CPU_EN */
+		s[0x5004 / 4] = 0x1ffffu;      /* V2_0_INTERRUPT_CPU_EN (incl. NEW_SLAVE_ATTACHED) */
 	} else {
 		s[0x0208 / 4] = 0xffffffffu;
-		s[0x0204 / 4] = 0x1fdfdu;
-		s[0x0210 / 4] = 0x1fdfdu;
+		s[0x0204 / 4] = 0x1ffffu;
+		s[0x0210 / 4] = 0x1ffffu;
 	}
 	s[0x0004 / 4] = 3u;                  /* COMP_CFG: enable + pulse */
 	__builtin_arm_dsb(0xf);
 	bool linked = false;
 	for (unsigned i = 0; i < 100 && !linked; i++) {
-		linked = (s[0x0014 / 4] & 1u) != 0;
+		if (v2) {
+			linked = (s[0x5064 / 4] & 1u) != 0; /* V2_0_LINK_STATUS: frame gen. */
+		} else {
+			linked = (s[0x0014 / 4] & 1u) != 0;
+		}
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-	s[0x0314 / 4] |= 0x80000000u;        /* continue exec on cmd ignore */
-	say("VA SWR master link %s (status %#x)\n", linked ? "UP" : "DOWN", s[0x0014 / 4]);
+	say("VA SWR master link %s (comp=%#x v2link=%#x)\n", linked ? "UP" : "DOWN",
+	    s[0x0014 / 4], v2 ? s[0x5064 / 4] : 0u);
 	/* The K90 dts declares swr-num-dev=5 on this master: if real slaves
 	 * enumerated, the mics may reach the macro as SWR_MIC channels decoded
 	 * off the bus rather than on the dedicated DMIC pads. */

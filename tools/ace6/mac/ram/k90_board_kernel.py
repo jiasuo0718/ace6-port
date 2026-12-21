@@ -398,7 +398,83 @@ annibale_audio_cdev_init(void)
             '\t\treturn false;\n'
             '\t}',
         )
-        wcd_helpers = '''
+        wcd_helpers = """
+static void
+mic_swr_wait_fifo(void)
+{
+\tif (va_swrm_regs == NULL) {
+\t\treturn;
+\t}
+\tfor (unsigned i = 0; i < 2000u; i++) {
+\t\tuint32_t st = va_swrm_regs[0x5050 / 4];
+\t\tif (((st >> 8) & 0x1fu) < 8u) {
+\t\t\treturn;
+\t\t}
+\t\tdelay_for_interval(10, NSEC_PER_USEC);
+\t}
+}
+
+static void
+mic_wcd939x_pulse_reset(void)
+{
+\tif (tlmm_base == 0) {
+\t\ttlmm_base = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+\t}
+\tif (tlmm_base == 0) {
+\t\treturn;
+\t}
+\tvm_offset_t cfg_reg = tlmm_base + 0x1000UL * 101u;
+\tvm_offset_t io_reg = cfg_reg + 4UL;
+\tuint32_t cfg = *(volatile uint32_t *)cfg_reg;
+\tcfg = (cfg & ~0x3ffu) | (1u << 9) | (1u << 6); /* GPIO output, 4 mA, no pull */
+\tif (cfg & (1u << 11)) {
+\t\tcfg |= (1u << 12);
+\t}
+\t*(volatile uint32_t *)io_reg = 0u;
+\t*(volatile uint32_t *)cfg_reg = cfg;
+\t__builtin_arm_dsb(0xf);
+\tdelay_for_interval(5, NSEC_PER_MSEC);
+\t*(volatile uint32_t *)io_reg = 2u;
+\t__builtin_arm_dsb(0xf);
+}
+
+static uint8_t
+mic_swr_scan_slave(bool verbose)
+{
+\tif (va_swrm_regs == NULL) {
+\t\treturn 0;
+\t}
+\tuint32_t status = va_swrm_regs[0x1090 / 4];
+\tuint8_t found = 0, fallback = 0;
+\tif (verbose) {
+\t\tsay("VA SWR slave status %#x, dev-ids", status);
+\t}
+\tfor (unsigned m = 1; m < 5u; m++) {
+\t\tuint32_t lo = va_swrm_regs[(0x0530 + m * 8) / 4];
+\t\tuint32_t hi = va_swrm_regs[(0x0534 + m * 8) / 4];
+\t\tuint32_t sel = (status >> (m * 2)) & 3u;
+\t\tif (verbose) {
+\t\t\tsay(" %u:%#x/%#x(s%u)", m, lo, hi, sel);
+\t\t}
+\t\tbool idmatch = (lo & 0xffffu) == 0x0217u || (hi & 0xffffu) == 0x0217u ||
+\t\t    ((lo >> 16) & 0xffffu) == 0x0217u || ((hi >> 16) & 0xffffu) == 0x0217u ||
+\t\t    lo == 0x00170223u || (lo & 0x00ffffffu) == 0x00170223u;
+\t\tif (idmatch && found == 0) {
+\t\t\tfound = (uint8_t)m;
+\t\t}
+\t\tif ((lo != 0 || hi != 0) && fallback == 0) {
+\t\t\tfallback = (uint8_t)m;
+\t\t}
+\t}
+\tif (verbose) {
+\t\tsay("\\n");
+\t}
+\tif (found == 0 && fallback != 0 && ((status >> (fallback * 2)) & 3u) != 0u) {
+\t\tfound = fallback;
+\t}
+\treturn found;
+}
+
 static uint8_t
 mic_swr_next_id(void)
 {
@@ -415,6 +491,7 @@ mic_swr_wr(uint8_t dev, uint16_t reg, uint8_t val, uint8_t force_cid)
 \tif (va_swrm_regs == NULL) {
 \t\treturn;
 \t}
+\tmic_swr_wait_fifo();
 \tuint8_t cid = force_cid ? force_cid : mic_swr_next_id();
 \tuint32_t cmd = ((uint32_t)val << 24) | ((uint32_t)(dev & 0x0fu) << 20) |
 \t    ((uint32_t)(cid & 0x0fu) << 16) | (uint32_t)reg;
@@ -429,12 +506,13 @@ mic_swr_rd(uint8_t dev, uint16_t reg, uint8_t *out)
 \tif (va_swrm_regs == NULL) {
 \t\treturn false;
 \t}
+\tmic_swr_wait_fifo();
 \tuint8_t cid = mic_swr_next_id();
 \tuint32_t cmd = (1u << 24) | ((uint32_t)(dev & 0x0fu) << 20) |
 \t    ((uint32_t)(cid & 0x0fu) << 16) | (uint32_t)reg;
 \tva_swrm_regs[0x5024 / 4] = cmd;
 \t__builtin_arm_dsb(0xf);
-\tfor (unsigned i = 0; i < 20u; i++) {
+\tfor (unsigned i = 0; i < 60u; i++) {
 \t\tdelay_for_interval(250, NSEC_PER_USEC);
 \t\tuint32_t v = va_swrm_regs[0x5040 / 4];
 \t\tif (((v >> 8) & 0x0fu) == cid) {
@@ -465,7 +543,7 @@ mic_wcd939x_init(void)
 
 \t/* Verified Ace 6 Android A active handset-mic register sequence (AMIC1->ADC1, AMIC5->ADC4) */
 \tstatic const struct { uint16_t reg; uint8_t val; } wcd_seq[] = {
-\t\t{ 0x3001u, 0x80u }, { 0x3009u, 0x0cu }, { 0x300bu, 0x02u },
+\t\t{ 0x3000u, 0x00u }, { 0x3001u, 0x80u }, { 0x3009u, 0x0cu }, { 0x300bu, 0x02u },
 \t\t{ 0x3402u, 0x01u }, { 0x3403u, 0x0eu }, { 0x3404u, 0x01u }, { 0x3406u, 0x03u },
 \t\t{ 0x3408u, 0x18u }, { 0x3409u, 0xf0u }, { 0x340bu, 0x55u },
 \t\t{ 0x340du, 0xfcu }, { 0x340eu, 0xfcu }, { 0x340fu, 0xfcu },
@@ -522,7 +600,7 @@ mic_wcd939x_init(void)
 \tsay("WCD939x active readback: dp1=%#x dp2=%#x 3127=%#x 3417=%#x\\n",
 \t    v_dp1, v_dp2, v_3127, v_3417);
 }
-'''
+"""
         mic_src = resident.one(
             mic_src,
             'static void mic_dump_regs(void);',
@@ -536,24 +614,26 @@ mic_wcd939x_init(void)
             '\t}\n'
             '\tsay("\\n");\n}',
             '\tva_swrm_regs = s;\n'
-            '\t/* Give WCD939x TX slave up to 50 ms to finish auto-enumeration */\n'
-            '\tfor (unsigned w = 0; w < 50u && (s[0x1090 / 4] == 0u); w++) {\n'
+            '\t/* Wait for WCD939x TX auto-enumeration; if it missed the first bus start,\n'
+            '\t * pulse codec reset with the bus clock already running and wait again. */\n'
+            '\tuint8_t wcd_dev = 0;\n'
+            '\tfor (unsigned w = 0; w < 150u && wcd_dev == 0; w++) {\n'
             '\t\tdelay_for_interval(1, NSEC_PER_MSEC);\n'
+            '\t\twcd_dev = mic_swr_scan_slave(false);\n'
             '\t}\n'
-            '\tsay("VA SWR slave status %#x, dev-ids", s[0x1090 / 4]);\n'
-            '\tva_swrm_wcd_dev = 0;\n'
-            '\tfor (unsigned m = 0; m < 5u; m++) {\n'
-            '\t\tuint32_t lo = s[(0x0530 + m * 8) / 4];\n'
-            '\t\tuint32_t hi = s[(0x0534 + m * 8) / 4];\n'
-            '\t\tsay(" %u:%#x/%#x", m, lo, hi);\n'
-            '\t\tif (m > 0u && (lo & 0x00ffffffu) == 0x00170223u) {\n'
-            '\t\t\tva_swrm_wcd_dev = (uint8_t)m;\n'
+            '\tif (wcd_dev == 0) {\n'
+            '\t\tsay("WCD939x not enumerated in 150 ms; reset retry on live bus\\n");\n'
+            '\t\tmic_wcd939x_pulse_reset();\n'
+            '\t\tfor (unsigned w = 0; w < 200u && wcd_dev == 0; w++) {\n'
+            '\t\t\tdelay_for_interval(1, NSEC_PER_MSEC);\n'
+            '\t\t\twcd_dev = mic_swr_scan_slave(false);\n'
             '\t\t}\n'
             '\t}\n'
-            '\tif (va_swrm_wcd_dev == 0 && ((s[0x1090 / 4] >> 2) & 3u) != 0u) {\n'
-            '\t\tva_swrm_wcd_dev = 1u;\n'
+            '\tva_swrm_wcd_dev = wcd_dev;\n'
+            '\twcd_dev = mic_swr_scan_slave(true);\n'
+            '\tif (wcd_dev != 0) {\n'
+            '\t\tva_swrm_wcd_dev = wcd_dev;\n'
             '\t}\n'
-            '\tsay("\\n");\n'
             '\tmic_wcd939x_init();\n'
             '}',
         )

@@ -384,15 +384,20 @@ loader_panic_sync_ufs(const char *reason, uint32_t flags)
 		at += (size_t)n;
 	}
 
+	/* Keep room for the newest console lines (including the PANIC caller line) even
+	 * when a large panic report is available. */
+	const size_t console_reserve = 64 * 1024;
 	if ((debug_buf_base != NULL && debug_buf_ptr > debug_buf_base) ||
 	    (panic_info != NULL && panic_info->eph_magic == EMBEDDED_PANIC_MAGIC && panic_info->eph_panic_log_len > 0)) {
 		static const char hdr[] = "\n--- panic report ---\n";
 		size_t hdr_len = sizeof(hdr) - 1;
+		size_t room = cap > at + hdr_len + console_reserve + 1 ?
+		    cap - at - hdr_len - console_reserve - 1 : 0;
 
-		if (cap - at > hdr_len + 1) {
+		if (room > 0) {
 			memcpy(p + at, hdr, hdr_len);
 			at += hdr_len;
-			at += loader_panic_extract_text(p + at, cap - at - 1);
+			at += loader_panic_extract_text(p + at, room);
 			p[at] = '\0';
 		}
 	}
@@ -407,8 +412,33 @@ loader_panic_sync_ufs(const char *reason, uint32_t flags)
 			if (hn > 0 && (size_t)hn < cap - at) {
 				at += (size_t)hn;
 			}
-			uint32_t log_start = loader_log_len - log_take;
-			memcpy(p + at, loader_log + log_start, log_take);
+			/*
+			 * Take the newest log_take bytes in chronological order. Once the
+			 * ring wrapped, loader_log_len is fixed at HEAD+RING and the live
+			 * position is loader_log_ring_at: a linear slice from log_len
+			 * points at the end of the stale buffer, not at the newest text.
+			 */
+			if (loader_log_linear || !loader_log_wrapped || loader_log_len <= LOADER_LOG_HEAD) {
+				uint32_t log_start = loader_log_len - log_take;
+				memcpy(p + at, loader_log + log_start, log_take);
+			} else {
+				uint32_t ring_at = loader_log_ring_at;
+				if (ring_at == 0) {
+					ring_at = LOADER_LOG_RING;
+				}
+				if (log_take <= ring_at) {
+					memcpy(p + at, loader_log + LOADER_LOG_HEAD + ring_at - log_take, log_take);
+				} else {
+					uint32_t older = log_take - ring_at;
+					if (older > LOADER_LOG_RING) {
+						older = LOADER_LOG_RING;
+					}
+					memcpy(p + at, loader_log + LOADER_LOG_HEAD + LOADER_LOG_RING - older, older);
+					if (ring_at > 0) {
+						memcpy(p + at + older, loader_log + LOADER_LOG_HEAD, ring_at);
+					}
+				}
+			}
 			at += log_take;
 			p[at] = '\0';
 		}

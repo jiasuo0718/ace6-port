@@ -257,8 +257,14 @@ static void *rw_completion_main(void *unused);
 	 * touched an IOSurface gets every internal texture it bound sampled at the centre
 	 * texel -- written-vs-unwritten separates "the fusion read an empty input" from
 	 * "the fusion read a populated input and still wrote zeros". */
+	/* Synchronous getBytes readbacks stall the GPU pipeline and flooded the log
+	 * (mediaanalysisd's VTMTS probes). Keep them opt-in for targeted triage. */
 	static unsigned probe_budget;
-	if (!wait_failed && probe_budget < 128) {
+	static int probe_enabled = -1;
+	if (probe_enabled < 0) {
+		probe_enabled = getenv("ANNIBALE_METAL_PROBE") != NULL;
+	}
+	if (!wait_failed && probe_enabled && probe_budget < 128) {
 		for (AnnibaleMetalWork *work in _work) {
 			if (work->pipeline == nil || work->textureCount == 0)
 				continue;
