@@ -78,6 +78,7 @@ TARGETS = [
     {"name": "anntouch", "type": "exe", "sources": ["src/apps/anntouch.c"], "flags": ["-O1"]},
     {"name": "orientd", "type": "exe", "sources": ["src/apps/orientd.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {"name": "annsh", "type": "exe", "sources": ["src/apps/annsh.c"], "flags": ["-O1"]},
+    {"name": "bindfile", "type": "exe", "sources": ["src/apps/bindfile.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {"name": "annsig", "type": "exe", "sources": ["src/apps/annsig.m"], "flags": ["-O1"]},
     {"name": "bluetool", "type": "exe", "sources": ["src/services/bluetool.c"], "flags": ["-O1", "-fblocks", "-framework", "Foundation", "-framework", "CoreFoundation"]},
     {"name": "framewatch", "type": "exe", "sources": ["src/apps/framewatch.m"], "flags": ["-O1"]},
