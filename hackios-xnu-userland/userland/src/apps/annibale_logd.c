@@ -17,6 +17,7 @@
  * Started from /annibale/etc/rc.jobs as root, next to annsh.
  */
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -42,10 +43,15 @@
 #define PREV_LOG         LOG_DIR "/prevboot.log"
 #define SAVE_INTERVAL    30
 #define KEEP_BYTES       (512 * 1024)
+#define APP_IPA          "/annibale/share/Ace6Logs.ipa"
+#define STAGE_DIR        "/private/var/tmp/ipa"
+#define STAGE_IPA        STAGE_DIR "/Ace6Logs.ipa"
+#define APP_MARKER       LOG_DIR "/ace6logs-installed"
 
 static uint64_t saved_hash;
 static size_t saved_len;
 static int saved_initialized;
+static time_t staged_at;
 
 static void
 say(const char *fmt, ...)
@@ -266,12 +272,117 @@ save_lastboot(void)
 	free(log);
 }
 
+/*
+ * Is Ace6Logs.app already in the user app container directory? If so, mark the one-shot
+ * auto-install done and remove the staged IPA so the TrollStore watcher does not reinstall it.
+ */
+static int
+app_installed(void)
+{
+	DIR *dir = opendir("/private/var/containers/Bundle/Application");
+	struct dirent *de;
+	int found = 0;
+
+	if (dir == NULL) {
+		return 0;
+	}
+	while ((de = readdir(dir)) != NULL) {
+		char path[512];
+		struct stat st;
+
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		if (snprintf(path, sizeof(path), "/private/var/containers/Bundle/Application/%s/Ace6Logs.app",
+		    de->d_name) >= (int)sizeof(path)) {
+			continue;
+		}
+		if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+			found = 1;
+			break;
+		}
+	}
+	closedir(dir);
+	if (found) {
+		int fd = open(APP_MARKER, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			close(fd);
+		}
+		(void)unlink(STAGE_IPA);
+		staged_at = 0;
+	}
+	return found;
+}
+
+/* Copy the bundled IPA into trollstorehelper watch's directory once per fresh data volume. */
+static void
+stage_app_once(void)
+{
+	struct stat st;
+	char tmp[] = STAGE_IPA ".tmp";
+
+	if (access(APP_MARKER, F_OK) == 0 || app_installed()) {
+		return;
+	}
+	if (stat(STAGE_IPA, &st) == 0 && st.st_size > 0) {
+		if (staged_at == 0) {
+			staged_at = time(NULL);
+		}
+		return;
+	}
+	if (stat(APP_IPA, &st) != 0 || st.st_size <= 0) {
+		return;
+	}
+	(void)mkdir(STAGE_DIR, 0755);
+	int in = open(APP_IPA, O_RDONLY);
+	if (in < 0) {
+		return;
+	}
+	int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (out < 0) {
+		close(in);
+		return;
+	}
+	int ok = 1;
+	for (;;) {
+		char buf[65536];
+		ssize_t n = read(in, buf, sizeof(buf));
+		if (n == 0) {
+			break;
+		}
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			ok = 0;
+			break;
+		}
+		if (write_all(out, buf, (size_t)n) != 0) {
+			ok = 0;
+			break;
+		}
+	}
+	if (ok) {
+		(void)fsync(out);
+	}
+	close(in);
+	close(out);
+	if (ok && rename(tmp, STAGE_IPA) == 0) {
+		staged_at = time(NULL);
+		say("annibale-logd: staged %s for TrollStore install", STAGE_IPA);
+	} else {
+		(void)unlink(tmp);
+	}
+}
+
 static void
 prepare_storage(void)
 {
 	struct stat st;
 
 	(void)mkdir(LOG_DIR, 0755);
+	(void)mkdir("/private/var/tmp", 0755);
+	(void)mkdir(STAGE_DIR, 0755);
 	if (stat(LAST_LOG, &st) == 0 && st.st_size > 0) {
 		(void)rename(LAST_LOG, PREV_LOG);
 	}
@@ -409,6 +520,7 @@ main(void)
 
 	signal(SIGPIPE, SIG_IGN);
 	prepare_storage();
+	stage_app_once();
 	server = socket(AF_INET, SOCK_STREAM, 0);
 	if (server < 0) {
 		say("annibale-logd: socket: %s", strerror(errno));
@@ -446,6 +558,18 @@ main(void)
 		if (now - last_save >= SAVE_INTERVAL) {
 			save_lastboot();
 			last_save = now;
+		}
+		if (staged_at != 0 && now - staged_at >= 5) {
+			/* The watcher removes the IPA once it has installed it; poll for the result. */
+			if (app_installed() || access(STAGE_IPA, F_OK) != 0) {
+				if (!app_installed()) {
+					int fd = open(APP_MARKER, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+					if (fd >= 0) {
+						close(fd);
+					}
+				}
+				staged_at = 0;
+			}
 		}
 	}
 	return 0;
