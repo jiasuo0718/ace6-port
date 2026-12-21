@@ -696,7 +696,6 @@ mic_dump_swr(void)
             '\tif (wcd_dev != 0) {\n'
             '\t\tva_swrm_wcd_dev = wcd_dev;\n'
             '\t}\n'
-            '\tmic_wcd939x_init();\n'
             '}',
         )
         mic_src = resident.one(
@@ -720,7 +719,11 @@ mic_dump_swr(void)
             '\tmic_setup_tx_macro(1, mic_dmic_sel, 0);',
             '\t/* Ace 6 WCD939x handset-mic: DEC0 <- SWR_MIC9 (AMIC5), DEC1 <- SWR_MIC4 (AMIC1) */\n'
             '\tmic_setup_tx_macro(0, 0x0au, 1);\n'
-            '\tmic_setup_tx_macro(1, 0x05u, 1);',
+            '\tmic_setup_tx_macro(1, 0x05u, 1);\n'
+            '\t/* v20: run the WCD939x port setup only after all pin probes and TX macro\n'
+            '\t * clock setup are done; probing swrclk/swrdata0 earlier cuts the bus\n'
+            '\t * after init and the slave drops its channel enable. */\n'
+            '\tmic_wcd939x_init();',
         )
         mic_src = resident.one(
             mic_src,
