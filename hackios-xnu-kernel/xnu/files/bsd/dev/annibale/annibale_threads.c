@@ -651,6 +651,36 @@ annibale_say_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 SYSCTL_PROC(_kern_annibale, OID_AUTO, say, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, annibale_say_sysctl, "A", "a line for the kernel log, from any process");
 
+/*
+ * kern.annibale.log: the kernel/loader log so far, readable on the phone (the log viewer app's
+ * annibale-logd reads it). loader_log_snapshot() (osfmk/arm64/loader_return.c) puts the head and
+ * the wrapped recent ring in order without stopping writers for more than the copy. The host's
+ * "fastboot oem log" path is unchanged; this only adds a local read.
+ */
+extern size_t loader_log_snapshot(char *dst, size_t cap);
+
+static int
+annibale_log_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	const size_t cap = 1536 * 1024 + 256;   /* head + ring + drop note + NUL */
+	char *text = kalloc_data(cap, Z_WAITOK);
+	size_t n;
+	int error;
+
+	if (text == NULL) {
+		return ENOMEM;
+	}
+	n = loader_log_snapshot(text, cap - 1);
+	text[n] = '\0';
+	error = SYSCTL_OUT(req, text, n);
+	kfree_data(text, cap);
+	return error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, annibale_log_sysctl, "A", "on-device snapshot of the kernel/loader log (head + recent ring)");
+
 extern void halt_all_cpus(boolean_t reboot) __attribute__((noreturn));
 
 static int

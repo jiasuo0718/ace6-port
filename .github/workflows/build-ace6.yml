@@ -7,7 +7,7 @@ on:
         description: 'jobs to run'
         default: all
         type: choice
-        options: [all, kernel, userland, air, input26, g45]
+        options: [all, kernel, userland, air, input26, g45, logs]
 
 concurrency:
   group: build-ace6-${{ inputs.only || 'all' }}
@@ -264,7 +264,7 @@ jobs:
         run: |
           cd hackios-xnu-userland/userland
           python3 compile_targets.py --force \
-            --target orientd --target bluetool \
+            --target orientd --target bluetool --target annibale-logd \
             --target libannibale-sb26.dylib --target libannibale-sbmetal-experiment.dylib \
             --target libannibale-media.dylib --target libannibale-vt.dylib \
             --target libannibale-oslog.dylib --target libannibale-oslogsb.dylib --target libannibale-xpcwatch.dylib \
@@ -287,8 +287,8 @@ jobs:
         run: |
           ls -la out/ace6/mac-build/input26-g45/input26-service
           cd hackios-xnu-userland/userland/obj
-          ls -la orientd bluetool bindfile init libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
-          shasum -a 256 ../../../out/ace6/mac-build/input26-g45/input26-service orientd bluetool bindfile init libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
+          ls -la orientd bluetool annibale-logd bindfile init libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
+          shasum -a 256 ../../../out/ace6/mac-build/input26-g45/input26-service orientd bluetool annibale-logd bindfile init libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib libannibale-media.dylib libannibale-vt.dylib libannibale-oslog.dylib libannibale-oslogsb.dylib libannibale-xpcwatch.dylib
 
       - uses: actions/upload-artifact@v4
         with:
@@ -297,6 +297,7 @@ jobs:
             out/ace6/mac-build/input26-g45/input26-service
             hackios-xnu-userland/userland/obj/orientd
             hackios-xnu-userland/userland/obj/bluetool
+            hackios-xnu-userland/userland/obj/annibale-logd
             hackios-xnu-userland/userland/obj/bindfile
             hackios-xnu-userland/userland/obj/init
             hackios-xnu-userland/userland/obj/libannibale-sb26.dylib
@@ -306,4 +307,29 @@ jobs:
             hackios-xnu-userland/userland/obj/libannibale-oslog.dylib
             hackios-xnu-userland/userland/obj/libannibale-oslogsb.dylib
             hackios-xnu-userland/userland/obj/libannibale-xpcwatch.dylib
+          if-no-files-found: error
+
+  ace6-logs-app:
+    if: ${{ inputs.only == 'all' || inputs.only == 'g45' || inputs.only == 'logs' }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Ace6Logs IPA
+        run: bash app/build_ace6logs_ipa.sh
+
+      - name: Verify app bundle
+        run: |
+          test -f app/build/Ace6Logs.ipa
+          test -x app/build/Payload/Ace6Logs.app/Ace6Logs
+          codesign -dv app/build/Payload/Ace6Logs.app 2>&1 | head -20
+          shasum -a 256 app/build/Ace6Logs.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ace6-logs-app
+          path: |
+            app/build/Ace6Logs.ipa
+            app/build/Payload/Ace6Logs.app
           if-no-files-found: error

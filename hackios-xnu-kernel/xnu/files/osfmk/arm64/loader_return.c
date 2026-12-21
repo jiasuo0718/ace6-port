@@ -486,6 +486,72 @@ loader_log_put_locked(char c)
 	}
 }
 
+/*
+ * A consistent snapshot of the running loader log for kern.annibale.log (bsd/dev/annibale/
+ * annibale_threads.c). Oldest first: the head, a note when the ring wrapped, then the ring from
+ * its oldest character. The log is copied under its writer lock, with interrupts off for the same
+ * reason loader_log_line() does it. Returns the number of bytes put in dst (at most cap).
+ */
+size_t
+loader_log_snapshot(char *dst, size_t cap)
+{
+	static const char note[] = "\n\n[... the log between the first 256 KB and the last 1 MB was dropped ...]\n\n";
+	uint64_t daif;
+	bool locked = false;
+	size_t out = 0;
+	uint32_t len, at, first, rest;
+
+	if (dst == NULL || cap == 0) {
+		return 0;
+	}
+	daif = __builtin_arm_rsr64("DAIF");
+	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
+	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
+		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
+	}
+	len = loader_log_len;
+	if (len > LOADER_LOG_SIZE) {
+		len = LOADER_LOG_SIZE;
+	}
+	if (loader_log_linear || len <= LOADER_LOG_HEAD || !loader_log_wrapped) {
+		size_t n = len < cap ? len : cap;
+		if (n != 0) {
+			__builtin_memcpy(dst, loader_log, n);
+		}
+		out = n;
+	} else {
+		size_t n = LOADER_LOG_HEAD < cap ? LOADER_LOG_HEAD : cap;
+		__builtin_memcpy(dst, loader_log, n);
+		out = n;
+		if (out < cap) {
+			size_t m = sizeof(note) - 1;
+			if (m > cap - out) {
+				m = cap - out;
+			}
+			__builtin_memcpy(dst + out, note, m);
+			out += m;
+		}
+		at = loader_log_ring_at;
+		first = LOADER_LOG_RING - at;
+		if (out < cap) {
+			size_t m = first < cap - out ? first : cap - out;
+			__builtin_memcpy(dst + out, loader_log + LOADER_LOG_HEAD + at, m);
+			out += m;
+		}
+		rest = at;
+		if (out < cap) {
+			size_t m = rest < cap - out ? rest : cap - out;
+			__builtin_memcpy(dst + out, loader_log + LOADER_LOG_HEAD, m);
+			out += m;
+		}
+	}
+	if (locked) {
+		os_atomic_store(&loader_log_lock, 0, release);
+	}
+	__builtin_arm_wsr64("DAIF", daif);
+	return out;
+}
+
 /* Oldest first: the head, a note about what was dropped, then the ring from its oldest character. */
 static void
 loader_log_linearize(void)

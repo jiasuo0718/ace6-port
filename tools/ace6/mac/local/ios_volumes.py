@@ -719,7 +719,7 @@ def build():
 
     (md1_root / 'etc/rc').write_bytes(b'exec /sbin/launchd\n')
     (md1_root / 'etc/inject.conf').write_bytes(INJECT_CONF.encode())
-    (md1_root / 'etc/rc.jobs').write_bytes(b'/annibale/bin/annsh &\n/annibale/bin/trollstorehelper watch &\n/annibale/bin/framewatch &\n')
+    (md1_root / 'etc/rc.jobs').write_bytes(b'/annibale/bin/annsh &\n/annibale/bin/trollstorehelper watch &\n/annibale/bin/framewatch &\n/annibale/bin/annibale-logd &\n')
     if POSTER_OSLOG:
         env_dir = md1_root / 'etc/env'
         env_dir.mkdir(parents=True, exist_ok=True)
