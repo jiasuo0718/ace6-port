@@ -34,6 +34,7 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -41,8 +42,15 @@
 #define LOG_DIR          "/private/var/annibale"
 #define LAST_LOG         LOG_DIR "/lastboot.log"
 #define PREV_LOG         LOG_DIR "/prevboot.log"
+#define BOOT_COUNT_FILE  LOG_DIR "/boot-count"
+#define PANIC_LOG        "/private/var/db/panic.log"
 #define SAVE_INTERVAL    30
+#define DIAG_INTERVAL    120
 #define KEEP_BYTES       (512 * 1024)
+#define DIAG_MAX_BYTES   (4 * 1024 * 1024 - 8192)
+#define DIAG_CRASH_FILES 3
+#define DIAG_CRASH_EACH  (128 * 1024)
+#define DIAG_PANIC_MAX   (512 * 1024)
 #define APP_IPA          "/annibale/share/Ace6Logs.ipa"
 #define STAGE_DIR        "/private/var/tmp/ipa"
 #define STAGE_IPA        STAGE_DIR "/Ace6Logs.ipa"
@@ -52,6 +60,15 @@ static uint64_t saved_hash;
 static size_t saved_len;
 static int saved_initialized;
 static time_t staged_at;
+static uint64_t diag_hash;
+static size_t diag_len;
+static int diag_initialized;
+static int diag_ok;
+static int diag_fail_reported;
+static size_t diag_saved_bytes;
+static unsigned boot_count;
+static size_t prev_panic_bytes;
+static int collected_crash_files;
 
 static void
 say(const char *fmt, ...)
@@ -272,6 +289,374 @@ save_lastboot(void)
 	free(log);
 }
 
+struct textbuf {
+	char *data;
+	size_t len;
+	size_t cap;
+	int overflow;
+};
+
+static int
+tb_reserve(struct textbuf *tb, size_t extra)
+{
+	size_t need, cap;
+	char *p;
+
+	if (extra > SIZE_MAX - tb->len) {
+		tb->overflow = 1;
+		return -1;
+	}
+	need = tb->len + extra + 1;
+	if (need > DIAG_MAX_BYTES) {
+		tb->overflow = 1;
+		return -1;
+	}
+	if (need <= tb->cap) {
+		return 0;
+	}
+	cap = tb->cap ? tb->cap : 65536;
+	while (cap < need && cap < DIAG_MAX_BYTES) {
+		cap *= 2;
+	}
+	if (cap > DIAG_MAX_BYTES) {
+		cap = DIAG_MAX_BYTES;
+	}
+	p = realloc(tb->data, cap);
+	if (p == NULL) {
+		return -1;
+	}
+	tb->data = p;
+	tb->cap = cap;
+	return 0;
+}
+
+static void
+tb_appendn(struct textbuf *tb, const char *s, size_t n)
+{
+	if (tb->overflow || n == 0) {
+		return;
+	}
+	if (n > DIAG_MAX_BYTES - tb->len) {
+		n = DIAG_MAX_BYTES - tb->len;
+		tb->overflow = 1;
+	}
+	if (tb_reserve(tb, n) != 0) {
+		return;
+	}
+	memcpy(tb->data + tb->len, s, n);
+	tb->len += n;
+	tb->data[tb->len] = '\0';
+}
+
+static void
+tb_appendf(struct textbuf *tb, const char *fmt, ...)
+{
+	char tmp[512];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	if ((size_t)n >= sizeof(tmp)) {
+		n = (int)sizeof(tmp) - 1;
+	}
+	tb_appendn(tb, tmp, (size_t)n);
+}
+
+static void
+tb_append_file(struct textbuf *tb, const char *path, size_t max_bytes)
+{
+	int fd = open(path, O_RDONLY);
+	struct stat st;
+	char buf[16384];
+	size_t got = 0;
+	ssize_t n;
+
+	if (fd < 0) {
+		tb_appendf(tb, "(could not open %s: %s)\n", path, strerror(errno));
+		return;
+	}
+	if (fstat(fd, &st) != 0) {
+		close(fd);
+		tb_appendf(tb, "(could not stat %s: %s)\n", path, strerror(errno));
+		return;
+	}
+	while (got < max_bytes) {
+		size_t want = sizeof(buf);
+		if (want > max_bytes - got) {
+			want = max_bytes - got;
+		}
+		n = read(fd, buf, want);
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			tb_appendf(tb, "(read error on %s: %s)\n", path, strerror(errno));
+			break;
+		}
+		if (n == 0) {
+			break;
+		}
+		tb_appendn(tb, buf, (size_t)n);
+		got += (size_t)n;
+	}
+	close(fd);
+	if (st.st_size > 0 && (off_t)got < st.st_size) {
+		tb_appendf(tb, "\n... [truncated, file is %lld bytes]\n", (long long)st.st_size);
+	}
+}
+
+static int
+file_size(const char *path)
+{
+	struct stat st;
+
+	if (stat(path, &st) != 0 || st.st_size < 0) {
+		return 0;
+	}
+	return st.st_size > 0x7fffffff ? 0x7fffffff : (int)st.st_size;
+}
+
+static int
+has_crash_suffix(const char *name)
+{
+	size_t n = strlen(name);
+
+	return (n > 4 && strcmp(name + n - 4, ".ips") == 0) ||
+	       (n > 6 && strcmp(name + n - 6, ".crash") == 0);
+}
+
+struct crash_file {
+	char path[512];
+	char name[128];
+	time_t mtime;
+	off_t size;
+};
+
+static int
+crash_compare(const void *a, const void *b)
+{
+	const struct crash_file *ca = a, *cb = b;
+
+	if (ca->mtime < cb->mtime) {
+		return 1;
+	}
+	if (ca->mtime > cb->mtime) {
+		return -1;
+	}
+	return strcmp(ca->name, cb->name);
+}
+
+static int
+collect_crashes(struct crash_file *out, int cap)
+{
+	static const char *const dirs[] = {
+		"/private/var/mobile/Library/Logs/CrashReporter",
+		"/Library/Logs/CrashReporter",
+		"/private/var/logs/CrashReporter",
+	};
+	int count = 0;
+
+	for (size_t d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
+		DIR *dir = opendir(dirs[d]);
+		struct dirent *de;
+
+		if (dir == NULL) {
+			continue;
+		}
+		while ((de = readdir(dir)) != NULL && count < cap) {
+			struct stat st;
+			struct crash_file *cf;
+
+			if (de->d_name[0] == '.' || !has_crash_suffix(de->d_name)) {
+				continue;
+			}
+			cf = &out[count];
+			if (snprintf(cf->path, sizeof(cf->path), "%s/%s", dirs[d], de->d_name) >=
+			    (int)sizeof(cf->path)) {
+				continue;
+			}
+			if (stat(cf->path, &st) != 0 || !S_ISREG(st.st_mode)) {
+				continue;
+			}
+			strlcpy(cf->name, de->d_name, sizeof(cf->name));
+			cf->mtime = st.st_mtime;
+			cf->size = st.st_size;
+			count++;
+		}
+		closedir(dir);
+	}
+	if (count > 1) {
+		qsort(out, (size_t)count, sizeof(out[0]), crash_compare);
+	}
+	return count;
+}
+
+static unsigned
+read_boot_count(void)
+{
+	char buf[32];
+	int fd = open(BOOT_COUNT_FILE, O_RDONLY);
+	ssize_t n;
+	unsigned value = 0;
+
+	if (fd < 0) {
+		return 0;
+	}
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) {
+		return 0;
+	}
+	buf[n] = '\0';
+	value = (unsigned)strtoul(buf, NULL, 10);
+	return value;
+}
+
+static void
+bump_boot_count(void)
+{
+	char buf[32];
+	char tmp[] = BOOT_COUNT_FILE ".tmp";
+	int fd;
+	int n;
+
+	boot_count = read_boot_count() + 1;
+	n = snprintf(buf, sizeof(buf), "%u\n", boot_count);
+	if (n <= 0 || (size_t)n >= sizeof(buf)) {
+		return;
+	}
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0) {
+		int ok = write_all(fd, buf, (size_t)n) == 0;
+		if (ok) {
+			(void)fsync(fd);
+		}
+		close(fd);
+		if (ok) {
+			(void)rename(tmp, BOOT_COUNT_FILE);
+		} else {
+			(void)unlink(tmp);
+		}
+	}
+}
+
+/*
+ * Build one diagnostic text bundle: kernel log, previous panic log, and the newest userspace
+ * crash reports. It is persisted in darwin_nvram through kern.annibale.diag_log so the Android
+ * export script can pull it after switching slots, without iOS or a network being available.
+ */
+static void
+save_diag(void)
+{
+	struct textbuf tb;
+	struct crash_file crashes[64];
+	char *klog = NULL;
+	size_t klog_len = 0;
+	char stamp[64] = "unknown";
+	struct tm tmv;
+	struct utsname un;
+	struct timespec mono;
+	time_t now;
+	int ncrash;
+	uint64_t hash;
+	int error;
+
+	memset(&tb, 0, sizeof(tb));
+	if (sysctl_get("kern.annibale.log", &klog, &klog_len) != 0) {
+		return;
+	}
+	now = time(NULL);
+	memset(&tmv, 0, sizeof(tmv));
+	if (localtime_r(&now, &tmv) != NULL) {
+		(void)strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S %z", &tmv);
+	}
+	memset(&un, 0, sizeof(un));
+	(void)uname(&un);
+	memset(&mono, 0, sizeof(mono));
+	(void)clock_gettime(CLOCK_MONOTONIC, &mono);
+	ncrash = collect_crashes(crashes, (int)(sizeof(crashes) / sizeof(crashes[0])));
+	collected_crash_files = ncrash;
+	prev_panic_bytes = (size_t)file_size(PANIC_LOG);
+
+	tb_appendf(&tb,
+	    "ACE6 DIAGNOSTIC BUNDLE v1\n"
+	    "saved_unix: %lld\n"
+	    "saved_local: %s\n"
+	    "boot_count: %u\n"
+	    "uptime_sec: %lld\n"
+	    "kernel: %s %s %s\n"
+	    "log_bytes: %zu\n"
+	    "crash_files: %d\n"
+	    "previous_panic_bytes: %zu\n",
+	    (long long)now, stamp, boot_count, (long long)mono.tv_sec,
+	    un.sysname, un.release, un.machine, klog_len, ncrash, prev_panic_bytes);
+	tb_appendf(&tb, "\n--- KERNEL LOG ---\n");
+	tb_appendn(&tb, klog, klog_len);
+	if (klog_len == 0 || klog[klog_len - 1] != '\n') {
+		tb_appendn(&tb, "\n", 1);
+	}
+	free(klog);
+
+	tb_appendf(&tb, "\n--- PREVIOUS PANIC LOG ---\n");
+	if (access(PANIC_LOG, R_OK) == 0) {
+		tb_append_file(&tb, PANIC_LOG, DIAG_PANIC_MAX);
+	} else {
+		tb_appendf(&tb, "(none)\n");
+	}
+	tb_appendf(&tb, "\n--- CRASH REPORTER ---\n");
+	if (ncrash <= 0) {
+		tb_appendf(&tb, "(no .ips/.crash files found)\n");
+	} else {
+		int listed = ncrash < 12 ? ncrash : 12;
+		for (int i = 0; i < listed; i++) {
+			tb_appendf(&tb, "- %s (%lld bytes, mtime %lld)\n",
+			    crashes[i].path, (long long)crashes[i].size, (long long)crashes[i].mtime);
+		}
+		for (int i = 0; i < ncrash && i < DIAG_CRASH_FILES; i++) {
+			tb_appendf(&tb, "\n### %s ###\n", crashes[i].path);
+			tb_append_file(&tb, crashes[i].path, DIAG_CRASH_EACH);
+		}
+	}
+	if (tb.overflow) {
+		const char note[] = "\n... [diagnostic bundle truncated to fit the nvram slot]\n";
+		if (tb.len + sizeof(note) - 1 < DIAG_MAX_BYTES) {
+			memcpy(tb.data + tb.len, note, sizeof(note) - 1);
+			tb.len += sizeof(note) - 1;
+			tb.data[tb.len] = '\0';
+		}
+	}
+	if (tb.data == NULL || tb.len == 0) {
+		free(tb.data);
+		return;
+	}
+	hash = fnv1a(tb.data, tb.len);
+	if (diag_initialized && hash == diag_hash && tb.len == diag_len) {
+		free(tb.data);
+		return;
+	}
+	error = sysctlbyname("kern.annibale.diag_log", NULL, NULL, tb.data, tb.len);
+	if (error == 0) {
+		diag_hash = hash;
+		diag_len = tb.len;
+		diag_initialized = 1;
+		diag_ok = 1;
+		diag_saved_bytes = tb.len;
+		diag_fail_reported = 0;
+	} else {
+		diag_ok = 0;
+		if (!diag_fail_reported) {
+			diag_fail_reported = 1;
+			say("annibale-logd: diag persist failed: %s", strerror(errno));
+		}
+	}
+	free(tb.data);
+}
+
 /*
  * Is Ace6Logs.app already in the user app container directory? If so, mark the one-shot
  * auto-install done and remove the staged IPA so the TrollStore watcher does not reinstall it.
@@ -417,9 +802,27 @@ handle_request(int fd, const char *method, const char *path)
 		free(log);
 		return;
 	}
+	if (strcmp(path, "/diag") == 0) {
+		if (sysctl_get("kern.annibale.diag_log", &log, &len) != 0 || len == 0) {
+			send_text(fd, 404, "Not Found", "还没有持久化的诊断包。\n");
+			return;
+		}
+		send_response(fd, 200, "OK", "text/plain; charset=utf-8", log, len);
+		free(log);
+		return;
+	}
+	if (strcmp(path, "/panic") == 0) {
+		if (read_file(PANIC_LOG, &log, &len) != 0 || len == 0) {
+			send_text(fd, 404, "Not Found", "没有上次开机的 panic 日志。\n");
+			return;
+		}
+		send_response(fd, 200, "OK", "text/plain; charset=utf-8", log, len);
+		free(log);
+		return;
+	}
 	if (strcmp(path, "/status") == 0) {
 		struct stat st;
-		char body[256];
+		char body[512];
 		int prev = 0;
 		int n;
 
@@ -427,10 +830,18 @@ handle_request(int fd, const char *method, const char *path)
 			prev = (int)(st.st_size > 0x7fffffff ? 0x7fffffff : st.st_size);
 		}
 		if (sysctl_get("kern.annibale.log", &log, &len) != 0) {
-			n = snprintf(body, sizeof(body), "{\"ok\":false,\"kernel_log\":false,\"prev_bytes\":%d}\n", prev);
+			n = snprintf(body, sizeof(body),
+			    "{\"ok\":false,\"kernel_log\":false,\"prev_bytes\":%d,\"diag_ok\":%s,"
+			    "\"diag_bytes\":%zu,\"boot_count\":%u,\"crash_files\":%d,\"panic_bytes\":%zu}\n",
+			    prev, diag_ok ? "true" : "false", diag_saved_bytes, boot_count,
+			    collected_crash_files, prev_panic_bytes);
 		} else {
-			n = snprintf(body, sizeof(body), "{\"ok\":true,\"kernel_log\":true,\"log_bytes\":%zu,\"prev_bytes\":%d}\n",
-			    len, prev);
+			n = snprintf(body, sizeof(body),
+			    "{\"ok\":true,\"kernel_log\":true,\"log_bytes\":%zu,\"prev_bytes\":%d,"
+			    "\"diag_ok\":%s,\"diag_bytes\":%zu,\"boot_count\":%u,\"crash_files\":%d,"
+			    "\"panic_bytes\":%zu}\n",
+			    len, prev, diag_ok ? "true" : "false", diag_saved_bytes, boot_count,
+			    collected_crash_files, prev_panic_bytes);
 		}
 		free(log);
 		if (n > 0 && (size_t)n < sizeof(body)) {
@@ -438,7 +849,7 @@ handle_request(int fd, const char *method, const char *path)
 		}
 		return;
 	}
-	send_text(fd, 404, "Not Found", "Ace6 logd: GET /log, /prevlog or /status\n");
+	send_text(fd, 404, "Not Found", "Ace6 logd: GET /log, /prevlog, /diag, /panic or /status\n");
 }
 
 static void
@@ -516,10 +927,11 @@ main(void)
 	int server;
 	struct sockaddr_in addr;
 	int one = 1;
-	time_t last_save;
+	time_t last_save, last_diag;
 
 	signal(SIGPIPE, SIG_IGN);
 	prepare_storage();
+	bump_boot_count();
 	stage_app_once();
 	server = socket(AF_INET, SOCK_STREAM, 0);
 	if (server < 0) {
@@ -538,6 +950,8 @@ main(void)
 	}
 	say("annibale-logd: listening on 127.0.0.1:%d", LOGD_PORT);
 	last_save = time(NULL) - SAVE_INTERVAL + 5;
+	last_diag = time(NULL);
+	save_diag();
 	for (;;) {
 		fd_set fds;
 		struct timeval tv = { 1, 0 };
@@ -558,6 +972,10 @@ main(void)
 		if (now - last_save >= SAVE_INTERVAL) {
 			save_lastboot();
 			last_save = now;
+		}
+		if (now - last_diag >= DIAG_INTERVAL) {
+			save_diag();
+			last_diag = now;
 		}
 		if (staged_at != 0 && now - staged_at >= 5) {
 			/* The watcher removes the IPA once it has installed it; poll for the result. */
