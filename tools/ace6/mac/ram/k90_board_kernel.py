@@ -561,44 +561,48 @@ mic_wcd939x_init(void)
 \t\t/* TX digital & SWR TX channel enable */
 \t\t{ 0x3120u, 0x02u }, { 0x3121u, 0x03u }, { 0x3122u, 0xe4u }, { 0x3123u, 0x0fu },
 \t\t{ 0x3127u, 0x01u }, { 0x3128u, 0x20u },
-\t\t/* WCD939x Slave DP1 (ADC1->SWR_MIC4) Bank 0 & Bank 1 */
-\t\t{ 0x0120u, 0x01u }, { 0x0122u, 0x01u }, { 0x0128u, 0x01u },
-\t\t{ 0x0130u, 0x01u }, { 0x0132u, 0x01u }, { 0x0138u, 0x01u },
-\t\t/* WCD939x Slave DP2 (ADC4->SWR_MIC9) Bank 0 & Bank 1 */
-\t\t{ 0x0220u, 0x02u }, { 0x0222u, 0x01u }, { 0x0228u, 0x02u },
-\t\t{ 0x0230u, 0x02u }, { 0x0232u, 0x01u }, { 0x0238u, 0x02u },
+\t\t/* Slave SCP clock base (19.2 MHz) and bus clock scale (div4) */
+\t\t{ 0x004du, 0x01u }, { 0x0062u, 0x03u },
+\t\t/* WCD939x Slave DP1 (ADC1->SWR_MIC4), bank 0 only (no bank switch) */
+\t\t{ 0x0102u, 0x00u }, { 0x0120u, 0x01u }, { 0x0122u, 0x01u },
+\t\t{ 0x0123u, 0x00u }, { 0x0124u, 0x00u }, { 0x0125u, 0x00u },
+\t\t{ 0x0128u, 0x01u },
 \t};
+\t/* Vendor init: analog bias enable + precharge pulse, then normal enable */
+\tmic_swr_wr(dev, 0x3000u, 0x00u, 0u);
+\tmic_swr_wr(dev, 0x3001u, 0xc0u, 0u);
+\tdelay_for_interval(10, NSEC_PER_MSEC);
+\tmic_swr_wr(dev, 0x3001u, 0x80u, 0u);
 \tfor (unsigned i = 0; i < sizeof(wcd_seq) / sizeof(wcd_seq[0]); i++) {
 \t\tmic_swr_wr(dev, wcd_seq[i].reg, wcd_seq[i].val, 0u);
 \t}
 
-\t/* VA_SWRM Master DP3 (SWR_MIC4/AMIC1) & DP4 (SWR_MIC9/AMIC5) Bank 0 & Bank 1 */
-\tva_swrm_regs[0x1324 / 4] = 0x01000001u;
-\tva_swrm_regs[0x1328 / 4] = 0x01u;
-\tva_swrm_regs[0x1364 / 4] = 0x01000001u;
-\tva_swrm_regs[0x1368 / 4] = 0x01u;
-\tva_swrm_regs[0x1380 / 4] = 0x01u;
-\tva_swrm_regs[0x1384 / 4] = 0x01u;
-\tva_swrm_regs[0x1424 / 4] = 0x02000001u;
-\tva_swrm_regs[0x1428 / 4] = 0x02u;
-\tva_swrm_regs[0x1464 / 4] = 0x02000001u;
-\tva_swrm_regs[0x1468 / 4] = 0x02u;
-\tva_swrm_regs[0x1480 / 4] = 0x01u;
-\tva_swrm_regs[0x1484 / 4] = 0x01u;
-\tva_swrm_regs[0x104c / 4] = 0x01u;
+\t/* VA_SWRM Master port 2 (SWRM_TX1_CH1) for ADC1/SWR_MIC4, bank 0 only.
+\t * Stock swr-port-mapping maps master port 2 -> ch types 46..49; the old
+\t * DP3/DP4 writes landed on port 3/4, which the TX macro never reads.
+\t * Layout is the SoundWire v2.0 qcom layout (port1 base 0x1124). */
+\tva_swrm_regs[0x1224 / 4] = 0x01000001u; /* PORT_CTRL: ch mask 1, off1/2 0, si 1 */
+\tva_swrm_regs[0x123c / 4] = 0x00u;       /* SAMPLECTRL2: si high byte */
+\tva_swrm_regs[0x1228 / 4] = 0x01u;       /* PORT_CTRL_2: lane ctrl 1 (UC0 DP1) */
+\tva_swrm_regs[0x1234 / 4] = 0xf0u;       /* HCTRL default */
+\t/* Keep the other master DPs off so only port 2 is active. */
+\tva_swrm_regs[0x1324 / 4] = 0x00u;
+\tva_swrm_regs[0x1328 / 4] = 0x00u;
+\tva_swrm_regs[0x1424 / 4] = 0x00u;
+\tva_swrm_regs[0x1428 / 4] = 0x00u;
 \t__builtin_arm_dsb(0xf);
-
-\t/* Broadcast SCP bank switch (dev=0xf, reg=0x0044, val=0x40, cid=0xf) */
-\tmic_swr_wr(0x0fu, 0x0044u, 0x40u, 0x0fu);
 \tdelay_for_interval(10, NSEC_PER_MSEC);
 
-\tuint8_t v_dp1 = 0, v_dp2 = 0, v_3127 = 0, v_3417 = 0;
+\tuint8_t v_scp = 0, v_dp1 = 0, v_si = 0, v_ln = 0, v_3127 = 0, v_3417 = 0;
+\t(void)mic_swr_rd(dev, 0x0044u, &v_scp);
 \t(void)mic_swr_rd(dev, 0x0120u, &v_dp1);
-\t(void)mic_swr_rd(dev, 0x0220u, &v_dp2);
+\t(void)mic_swr_rd(dev, 0x0122u, &v_si);
+\t(void)mic_swr_rd(dev, 0x0128u, &v_ln);
 \t(void)mic_swr_rd(dev, 0x3127u, &v_3127);
 \t(void)mic_swr_rd(dev, 0x3417u, &v_3417);
-\tsay("WCD939x active readback: dp1=%#x dp2=%#x 3127=%#x 3417=%#x\\n",
-\t    v_dp1, v_dp2, v_3127, v_3417);
+\tsay("WCD939x readback: mst=%#x mport2=%#x/%#x/%#x scp=%#x dp1=%#x si=%#x ln=%#x 3127=%#x 3417=%#x\\n",
+\t    va_swrm_regs[0x104c / 4], va_swrm_regs[0x1224 / 4], va_swrm_regs[0x1228 / 4],
+\t    va_swrm_regs[0x1234 / 4], v_scp, v_dp1, v_si, v_ln, v_3127, v_3417);
 }
 """
         mic_src = resident.one(
@@ -642,7 +646,11 @@ mic_wcd939x_init(void)
             '\tregs[(tx + 4) / 4] = (1u << 7) | (2u << 5); /* DMIC select, 150 Hz HPF */\n'
             '\tregs[tx / 4] = (1u << 5) | 4u;     /* TX CLK_EN, 48 kHz, unmuted */',
             '\tif (swr && is_tx) {\n'
-            '\t\tregs[(tx + 4) / 4] = 0x10u;        /* SWR_MIC analog input (bit 7 = 0), HPF */\n'
+            '\t\tregs[0x0008 / 4] |= 1u;               /* CDC_TX_SWR_CLK_EN: TX_SWR_CLK supply */\n'
+            '\t\tuint32_t cfg0 = regs[(tx + 4) / 4];\n'
+            '\t\tcfg0 &= ~((1u << 7) | (3u << 5));      /* SWR_MIC: bit7=0, HPF 150Hz */\n'
+            '\t\tcfg0 |= 2u << 5;\n'
+            '\t\tregs[(tx + 4) / 4] = cfg0;            /* keep reset bit4 */\n'
             '\t\tregs[(tx + 8) / 4] = 0x0bu;\n'
             '\t} else {\n'
             '\t\tregs[(tx + 4) / 4] = (1u << 7) | (2u << 5); /* DMIC select, 150 Hz HPF */\n'
@@ -655,6 +663,18 @@ mic_wcd939x_init(void)
             '\t/* Ace 6 WCD939x handset-mic: DEC0 <- SWR_MIC9 (AMIC5), DEC1 <- SWR_MIC4 (AMIC1) */\n'
             '\tmic_setup_tx_macro(0, 0x0au, 1);\n'
             '\tmic_setup_tx_macro(1, 0x05u, 1);',
+        )
+        mic_src = resident.one(
+            mic_src,
+            '\tmic_program_dec(tregs, dec, dmic, swr, true);\n}',
+            '\tmic_program_dec(tregs, dec, dmic, swr, true);\n'
+            '\tif (dec == 1u) {\n'
+            '\t\tsay("TX DEC1: mux cfg0 %#x cfg1 %#x | swr ctl %#x tx ctl %#x cfg0 %#x sec2 %#x gain %#x\\n",\n'
+            '\t\t    tregs[0x0108 / 4], tregs[0x010c / 4], tregs[0x0008 / 4],\n'
+            '\t\t    tregs[0x0480 / 4], tregs[0x0484 / 4], tregs[0x0498 / 4],\n'
+            '\t\t    tregs[0x048c / 4]);\n'
+            '\t}\n'
+            '}',
         )
         mic_src = resident.one(
             mic_src,
