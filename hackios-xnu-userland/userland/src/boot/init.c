@@ -517,6 +517,9 @@ own_tree(const char *path, int uid)
 	return ok;
 }
 
+#include "init_mount.inc"
+#include "init_weights.inc"
+
 /*
  * Copy the system's VAD directory into writable /private/var and swap in our
  * graph_configurations.plist (no microphone 'fiid' properties, which the port's dspg
@@ -524,80 +527,6 @@ own_tree(const char *path, int uid)
  * bind the whole staged directory back over the system directory from PID 1, which
  * also passes bindfs's entitlement check.
  */
-static int
-copy_tree(const char *from, const char *to)
-{
-	struct stat st, dst;
-	off_t position = 0;
-	int ok = 1, fd;
-
-	if (lstat(from, &st) != 0) {
-		printf("  vad overlay: %s: %s\n", from, strerror(errno));
-		return 0;
-	}
-	if ((st.st_mode & S_IFMT) == S_IFDIR) {
-		if (mkdir(to, 0755) != 0 && errno != EEXIST) {
-			printf("  vad overlay: mkdir %s: %s\n", to, strerror(errno));
-			return 0;
-		}
-		chmod(to, st.st_mode & 0777);
-		chown(to, st.st_uid, st.st_gid);
-		if (lstat(to, &dst) != 0 || (dst.st_mode & S_IFMT) != S_IFDIR) {
-			return 0;
-		}
-		fd = open(from, O_RDONLY | O_DIRECTORY, 0);
-		if (fd < 0) {
-			return 0;
-		}
-		while (ok) {
-			char buf[4096];
-			ssize_t got = getdirentries(fd, buf, sizeof(buf), &position);
-			if (got <= 0) {
-				ok = ok && got == 0;
-				break;
-			}
-			for (ssize_t at = 0; at < got && ok; at += ((struct dirent *)(buf + at))->d_reclen) {
-				const char *name = ((struct dirent *)(buf + at))->d_name;
-				char cfrom[1024], cto[1024];
-
-				if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-					continue;
-				}
-				if (strlen(from) + strlen(name) + 2 > sizeof(cfrom) ||
-				    strlen(to) + strlen(name) + 2 > sizeof(cto)) {
-					ok = 0;
-					break;
-				}
-				strcpy(cfrom, from); strcpy(cfrom + strlen(cfrom), "/"); strcpy(cfrom + strlen(cfrom), name);
-				strcpy(cto, to); strcpy(cto + strlen(cto), "/"); strcpy(cto + strlen(cto), name);
-				if (!copy_tree(cfrom, cto)) {
-					ok = 0;
-				}
-			}
-		}
-		close(fd);
-		return ok;
-	}
-	if ((st.st_mode & S_IFMT) == S_IFREG) {
-		if (!copy_file(from, to, st.st_mode & 0777, st.st_uid, st.st_gid)) {
-			printf("  vad overlay: copy %s failed\n", from);
-			return 0;
-		}
-		return 1;
-	}
-	if ((st.st_mode & S_IFMT) == S_IFLNK) {
-		char target[512];
-		ssize_t len = readlink(from, target, sizeof(target) - 1);
-		if (len < 0) {
-			return 0;
-		}
-		target[len] = 0;
-		unlink(to);
-		return symlink(target, to) == 0;
-	}
-	return 1;
-}
-
 static void
 bind_vad_overlay(void)
 {
@@ -606,6 +535,7 @@ bind_vad_overlay(void)
 	const char *stage = "/private/var/annibale-vad";
 	struct stat st;
 	char staged_plist[256];
+	int files = 0;
 
 	if (lstat(src, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
 		return;
@@ -613,7 +543,7 @@ bind_vad_overlay(void)
 	if (lstat(patched, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) {
 		return;
 	}
-	if (!copy_tree(src, stage)) {
+	if (!copy_tree(src, stage, &files)) {
 		printf("  vad overlay: staging failed, keeping the volume's VAD\n");
 		return;
 	}
@@ -624,12 +554,10 @@ bind_vad_overlay(void)
 		return;
 	}
 	if (bind_dir(stage, src)) {
-		printf("  vad overlay: %s\n", src);
+		printf("  vad overlay: %s (%d entries staged)\n", src, files);
 	}
 }
 
-#include "init_mount.inc"
-#include "init_weights.inc"
 
 static int
 count_entries(const char *path)
