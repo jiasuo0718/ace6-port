@@ -586,20 +586,23 @@ mic_wcd939x_init(void)
 \tuint16_t sl_base = (uint16_t)(0x0120u + 0x10u * bank);
 \tuint32_t mst_off = 0x1224u + 0x40u * bank;
 \tmic_swr_wr(dev, (uint16_t)(0x00e0u + 0x10u * bank), 0x01u, 0u);
+\tmic_swr_wr(dev, (uint16_t)(0x0062u + 0x10u * bank), 0x03u, 0u);
 \tmic_swr_wr(dev, (uint16_t)(sl_base + 0x00u), 0x01u, 0u); /* channel enable mask 1 */
 \tmic_swr_wr(dev, (uint16_t)(sl_base + 0x02u), 0x01u, 0u); /* sample interval 1 */
 \tmic_swr_wr(dev, (uint16_t)(sl_base + 0x03u), 0x00u, 0u);
 \tmic_swr_wr(dev, (uint16_t)(sl_base + 0x04u), 0x00u, 0u);
 \tmic_swr_wr(dev, (uint16_t)(sl_base + 0x05u), 0x00u, 0u);
-\tmic_swr_wr(dev, (uint16_t)(sl_base + 0x08u), 0x01u, 0u); /* lane ctrl 1 (UC0) */
+\tmic_swr_wr(dev, (uint16_t)(sl_base + 0x08u), 0x02u, 0u); /* lane ctrl 2 (lane 1) */
+\tmic_swr_wr(dev, 0x0103u, 0x0fu, 0u); /* BlockCtrl1: 16-bit word length-1 */
 
 \t/* VA_SWRM Master port 2 (SWRM_TX1_CH1) for ADC1/SWR_MIC4 in target bank.
-\t * Stock swr-port-mapping maps master port 2 -> ch types 46..49.
+\t * Stock swr2 DTS: port2 sinterval-low=1, offset1=0, lane-control=2.
 \t * Layout is the SoundWire v2.0 qcom layout (port1 base 0x1124). */
 \tva_swrm_regs[mst_off / 4] = 0x01000001u; /* PORT_CTRL: ch mask 1, off1/2 0, si 1 */
-\tva_swrm_regs[(mst_off + 4u) / 4] = 0x00u; /* SAMPLECTRL2: si high byte */
-\tva_swrm_regs[(mst_off + 8u) / 4] = 0x01u; /* PORT_CTRL_2: lane ctrl 1 (UC0 DP1) */
+\tva_swrm_regs[(mst_off + 4u) / 4] = 0x02u; /* PORT_CTRL_2: lane ctrl 2 (UC1) */
 \tva_swrm_regs[(mst_off + 0x10u) / 4] = 0xf0u; /* HCTRL default */
+\tva_swrm_regs[(mst_off + 0x18u) / 4] = 0x00u; /* SAMPLECTRL2: si high byte */
+\tva_swrm_regs[0x122c / 4] = 0x0fu; /* PORT2 BLOCK_CTRL_1: 16-bit word length-1 */
 \t/* Keep the other master DPs off in the target bank. */
 \tuint32_t dp3 = 0x1324u + 0x40u * bank, dp4 = 0x1424u + 0x40u * bank;
 \tva_swrm_regs[dp3 / 4] = 0x00u; va_swrm_regs[(dp3 + 4u) / 4] = 0x00u;
@@ -612,17 +615,19 @@ mic_wcd939x_init(void)
 \tmic_swr_wr(0x0fu, (uint16_t)(0x0060u + 0x10u * bank), 0x0fu, 0x0fu);
 \tdelay_for_interval(20, NSEC_PER_MSEC);
 
-\tuint8_t v_scp = 0, v_dp1 = 0, v_si = 0, v_ln = 0, v_3127 = 0, v_3417 = 0;
+\tuint8_t v_scp = 0, v_dp1 = 0, v_si = 0, v_ln = 0, v_wlen = 0, v_3127 = 0, v_3417 = 0;
 \t(void)mic_swr_rd(dev, 0x0044u, &v_scp);
 \t(void)mic_swr_rd(dev, sl_base, &v_dp1);
 \t(void)mic_swr_rd(dev, (uint16_t)(sl_base + 0x02u), &v_si);
 \t(void)mic_swr_rd(dev, (uint16_t)(sl_base + 0x08u), &v_ln);
+\t(void)mic_swr_rd(dev, 0x0103u, &v_wlen);
 \t(void)mic_swr_rd(dev, 0x3127u, &v_3127);
 \t(void)mic_swr_rd(dev, 0x3417u, &v_3417);
-\tsay("WCD939x readback: mst=%#x bank=%u mst_bank=%u mport2=%#x/%#x/%#x scp=%#x dp1=%#x si=%#x ln=%#x 3127=%#x 3417=%#x\\n",
+\tsay("WCD939x readback: mst=%#x bank=%u mst_bank=%u mport2=%#x/%#x/%#x mwlen=%#x scp=%#x dp1=%#x si=%#x ln=%#x swlen=%#x 3127=%#x 3417=%#x\\n",
 \t    va_swrm_regs[0x104c / 4], bank, va_swrm_regs[0x104c / 4] & 1u,
-\t    va_swrm_regs[mst_off / 4], va_swrm_regs[(mst_off + 8u) / 4],
-\t    va_swrm_regs[(mst_off + 0x10u) / 4], v_scp, v_dp1, v_si, v_ln, v_3127, v_3417);
+\t    va_swrm_regs[mst_off / 4], va_swrm_regs[(mst_off + 4u) / 4],
+\t    va_swrm_regs[(mst_off + 0x10u) / 4], va_swrm_regs[0x122c / 4],
+\t    v_scp, v_dp1, v_si, v_ln, v_wlen, v_3127, v_3417);
 }
 
 static void
@@ -633,7 +638,7 @@ mic_dump_swr(void)
 \t}
 \tuint8_t dev = va_swrm_wcd_dev;
 \tuint8_t scp = 0, b0_en = 0, b0_si = 0, b0_ln = 0;
-\tuint8_t b1_en = 0, b1_si = 0, b1_ln = 0, b1_ckd = 0, b1_scl = 0;
+\tuint8_t b1_en = 0, b1_si = 0, b1_ln = 0, b1_ckd = 0, b1_scl = 0, slv_wlen = 0;
 \t(void)mic_swr_rd(dev, 0x0044u, &scp);
 \t(void)mic_swr_rd(dev, 0x0120u, &b0_en);
 \t(void)mic_swr_rd(dev, 0x0122u, &b0_si);
@@ -643,10 +648,12 @@ mic_dump_swr(void)
 \t(void)mic_swr_rd(dev, 0x0138u, &b1_ln);
 \t(void)mic_swr_rd(dev, 0x00f0u, &b1_ckd);
 \t(void)mic_swr_rd(dev, 0x0072u, &b1_scl);
-\tsay("SWR live: mst_st=%#x f0=%#x f1=%#x p2 b0=%#x/%#x/%#x b1=%#x/%#x/%#x | slv scp=%#x b0=%#x/%#x/%#x b1=%#x/%#x/%#x ckd=%#x scl=%#x\\n",
+\t(void)mic_swr_rd(dev, 0x0103u, &slv_wlen);
+\tsay("SWR live: mst_st=%#x f0=%#x f1=%#x p2 b0=%#x/%#x/%#x b1=%#x/%#x/%#x wlen=%#x/%#x | slv scp=%#x b0=%#x/%#x/%#x b1=%#x/%#x/%#x ckd=%#x scl=%#x\\n",
 \t    va_swrm_regs[0x104c / 4], va_swrm_regs[0x101c / 4], va_swrm_regs[0x105c / 4],
 \t    va_swrm_regs[0x1224 / 4], va_swrm_regs[0x1228 / 4], va_swrm_regs[0x1234 / 4],
 \t    va_swrm_regs[0x1264 / 4], va_swrm_regs[0x1268 / 4], va_swrm_regs[0x1274 / 4],
+\t    va_swrm_regs[0x122c / 4], slv_wlen,
 \t    scp, b0_en, b0_si, b0_ln, b1_en, b1_si, b1_ln, b1_ckd, b1_scl);
 }
 """
