@@ -130,32 +130,6 @@ mount_dir(const char *path)
 }
 
 /*
- * Overlay our own copy of Apple's VirtualAudio graph configurations over the system
- * directory. The file carries microphone routes with a 'fiid' property the port's dspg
- * graphs do not define, making route activation throw and fall back to Null_Device.
- * mount(2) on iOS refuses regular-file mount points (ENOTDIR), so we bind a whole
- * directory staged on md1; as PID 1 init passes bindfs's entitlement check.
- */
-static void
-bind_vad_overlay(void)
-{
-	const char *src = in_image("/lib/audio/VAD");
-	const char *dst = "/Library/Audio/Tunings/AID8023/VAD";
-	struct stat ss, ds;
-
-	if (lstat(src, &ss) != 0 || (ss.st_mode & S_IFMT) != S_IFDIR) {
-		return;
-	}
-	if (lstat(dst, &ds) != 0 || (ds.st_mode & S_IFMT) != S_IFDIR) {
-		printf("  vad overlay: %s is not a directory\n", dst);
-		return;
-	}
-	if (bind_dir(src, dst)) {
-		printf("  vad overlay: %s\n", dst);
-	}
-}
-
-/*
  * root_apfs=DEV mounts the read-only iOS volume and binds the boot image's launchd jobs, xpc
  * cache, HAL plug-ins and Metal bundle over its system paths. Staged applications get synthetic
  * names in /Applications before /private/var is mounted. No system-volume data is written.
@@ -541,6 +515,117 @@ own_tree(const char *path, int uid)
 	}
 	close(fd);
 	return ok;
+}
+
+/*
+ * Copy the system's VAD directory into writable /private/var and swap in our
+ * graph_configurations.plist (no microphone 'fiid' properties, which the port's dspg
+ * graphs do not define). mount(2) refuses regular-file mount points (ENOTDIR), so we
+ * bind the whole staged directory back over the system directory from PID 1, which
+ * also passes bindfs's entitlement check.
+ */
+static int
+copy_tree(const char *from, const char *to)
+{
+	struct stat st, dst;
+	off_t position = 0;
+	int ok = 1, fd;
+
+	if (lstat(from, &st) != 0) {
+		printf("  vad overlay: %s: %s\n", from, strerror(errno));
+		return 0;
+	}
+	if ((st.st_mode & S_IFMT) == S_IFDIR) {
+		if (mkdir(to, 0755) != 0 && errno != EEXIST) {
+			printf("  vad overlay: mkdir %s: %s\n", to, strerror(errno));
+			return 0;
+		}
+		chmod(to, st.st_mode & 0777);
+		chown(to, st.st_uid, st.st_gid);
+		if (lstat(to, &dst) != 0 || (dst.st_mode & S_IFMT) != S_IFDIR) {
+			return 0;
+		}
+		fd = open(from, O_RDONLY | O_DIRECTORY, 0);
+		if (fd < 0) {
+			return 0;
+		}
+		while (ok) {
+			char buf[4096];
+			ssize_t got = getdirentries(fd, buf, sizeof(buf), &position);
+			if (got <= 0) {
+				ok = ok && got == 0;
+				break;
+			}
+			for (ssize_t at = 0; at < got && ok; at += ((struct dirent *)(buf + at))->d_reclen) {
+				const char *name = ((struct dirent *)(buf + at))->d_name;
+				char cfrom[1024], cto[1024];
+
+				if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+					continue;
+				}
+				if (strlen(from) + strlen(name) + 2 > sizeof(cfrom) ||
+				    strlen(to) + strlen(name) + 2 > sizeof(cto)) {
+					ok = 0;
+					break;
+				}
+				strcpy(cfrom, from); strcpy(cfrom + strlen(cfrom), "/"); strcpy(cfrom + strlen(cfrom), name);
+				strcpy(cto, to); strcpy(cto + strlen(cto), "/"); strcpy(cto + strlen(cto), name);
+				if (!copy_tree(cfrom, cto)) {
+					ok = 0;
+				}
+			}
+		}
+		close(fd);
+		return ok;
+	}
+	if ((st.st_mode & S_IFMT) == S_IFREG) {
+		if (!copy_file(from, to, st.st_mode & 0777, st.st_uid, st.st_gid)) {
+			printf("  vad overlay: copy %s failed\n", from);
+			return 0;
+		}
+		return 1;
+	}
+	if ((st.st_mode & S_IFMT) == S_IFLNK) {
+		char target[512];
+		ssize_t len = readlink(from, target, sizeof(target) - 1);
+		if (len < 0) {
+			return 0;
+		}
+		target[len] = 0;
+		unlink(to);
+		return symlink(target, to) == 0;
+	}
+	return 1;
+}
+
+static void
+bind_vad_overlay(void)
+{
+	const char *src = "/Library/Audio/Tunings/AID8023/VAD";
+	const char *patched = in_image("/lib/audio/graph_configurations_v11.plist");
+	const char *stage = "/private/var/annibale-vad";
+	struct stat st;
+	char staged_plist[256];
+
+	if (lstat(src, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+		return;
+	}
+	if (lstat(patched, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) {
+		return;
+	}
+	if (!copy_tree(src, stage)) {
+		printf("  vad overlay: staging failed, keeping the volume's VAD\n");
+		return;
+	}
+	strcpy(staged_plist, stage);
+	strcpy(staged_plist + strlen(staged_plist), "/graph_configurations.plist");
+	if (!copy_file(patched, staged_plist, 0644, 0, 0)) {
+		printf("  vad overlay: could not write %s, keeping the volume's VAD\n", staged_plist);
+		return;
+	}
+	if (bind_dir(stage, src)) {
+		printf("  vad overlay: %s\n", src);
+	}
 }
 
 #include "init_mount.inc"
