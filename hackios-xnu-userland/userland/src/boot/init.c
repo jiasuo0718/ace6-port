@@ -1061,6 +1061,16 @@ main(int argc, char **argv, char **envp)
 		reboot(RB_HALT);
 		return 1;
 	}
+	{
+		struct stat etp_st;
+		if (stat(in_image("/EventTimingProfiles"), &etp_st) == 0 &&
+		    mount("bindfs", "/System/Library/EventTimingProfiles", MNT_RDONLY,
+		        (void *)in_image("/EventTimingProfiles")) != 0) {
+			printf("init: event timing profiles mount failed: %s\n", strerror(errno));
+			reboot(RB_HALT);
+			return 1;
+		}
+	}
 	show_system();
 	if (!mount_writable()) {
 		printf("init: data volume mount failed; stopping before launchd\n");
