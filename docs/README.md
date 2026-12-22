@@ -10,6 +10,7 @@
 
 ## 2. 使用、开发与设备操作
 
+- [安全须知与刷机红线](safety.md)：适用范围与已知限制、ARB/固件版本红线、强制操作顺序、停止条件与给 AI Agent 的强制指令。
 - [体验说明](user-guide.md)：面向体验用户的完整准备、固件提取、镜像合成、分区部署与刷入说明（含 AI Agent 提示词）。
 - [双系统分区与持久化部署手册](plan/dual-boot-setup.md)：PLQ110 UFS LUN 0 缩容划分 `darwin` / `darwin_var` / `darwin_nvram`、写入系统盘、建立 APFS 数据卷与双系统切换。
 - [开发指南](development.md)：macOS 源码构建流水线（`patch_md1_align.py` → `k90_board_kernel.py` → `k90_mu_package.py`）、`k90_flash_slot_b.py` 校验刷机与 `rsh.py` 活机调试。

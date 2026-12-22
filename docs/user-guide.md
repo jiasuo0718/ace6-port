@@ -4,21 +4,24 @@
 
 本文面向想在自己的 **一加 Ace 6（`PLQ110`）** 上体验 iOS 26 的用户：在 **macOS 或 Linux** 上使用预构建 Release 包、本机读取的设备树与硬件固件以及原版 IPSW，离线合成专属于你这台手机的 `boot-ios.img`，再完成预检与刷入。全程不需要 Xcode、Clang 或 Docker。
 
-项目仍在实验阶段，目前仅在一台 PLQ110 真机上验证过。写分区和刷机存在风险，开始前请务必备份个人数据与原厂分区。
+项目仍在实验阶段，目前仅在一台 PLQ110 真机上验证过。写分区和刷机存在风险，开始前请务必阅读[安全须知](safety.md)并备份个人数据与原厂分区。
+
+> **不要跨版本乱刷**：同机型不等于固件通用。不同 ColorOS/固件版本或不同区域的 `boot`、`init_boot`、`vbmeta`、`dtbo`、`vendor_boot`、`modem` 不得混用；按社区记录，PLQ110 从 `ColorOS PLQ110_16.0.5.700(CN01) A.39` 及之后版本启用 ARB，禁止降级。本项目也没有完整 App Store 登录/下载链路，部分解密 IPA 可能无法登录，不适合作为日常主力系统。
 
 ## 1. 交给 AI Agent
 
-把下面这段话交给 AI Agent，它会按本文与备份手册逐步完成检查和准备，并在每次写分区或刷机前等你确认：
+把下面这段话交给 AI Agent。它会先读安全文档并逐步完成检查和准备，在每次写分区或刷机前等你明确确认：
 
 ```text
-请协助我为一加 Ace 6（PLQ110）部署 hackios-oneplus-ace6-plq110。按仓库里的 docs/user-guide.md 与 docs/backup/README.md 操作。先问清我的电脑系统、手机存储容量和想给 iOS 数据盘分多少空间；只读核对机型（PLQ110）、bootloader 解锁状态、root、当前 Android 槽位和 UFS LUN 0/4 分区表，并提醒我完成 boot_a/boot_b/vbmeta_b 和个人数据备份。下载或准备 23G90 IPSW、提取本机 runtime.dtb、Wi-Fi MAC 与硬件固件后，调用 tools/release/assemble.py 合成 boot-ios.img，刷写 boot_b 之前先做 preflight 与临时 RAM 验证。每次写分区、写系统盘、刷引导镜像或切换槽位前，列出设备序列号、目标分区、文件 SHA-256 和回滚方法，等我确认。不要锁定 bootloader。
+请协助我为一加 Ace 6（PLQ110）部署 hackios-oneplus-ace6-plq110。先完整阅读 docs/safety.md、docs/user-guide.md、docs/backup/README.md 与 AGENTS.md，严格遵守安全红线。先问清我的电脑系统、手机当前 ColorOS/固件版本、存储容量和想给 iOS 数据盘分多少空间；只读核对机型（PLQ110）、Bootloader 解锁状态、root、当前 Android 槽位、UFS LUN 0/4 分区表和 ARB/防回滚风险。若机型、版本、分区或 ARB 状态不匹配或无法确认就停止并报告。提醒我完成 boot_a/boot_b/vbmeta_b、LUN 0/4 GPT 和个人数据备份；禁止降级已启用 ARB 的系统，禁止混用不同固件版本或区域的 boot、init_boot、vbmeta、dtbo、vendor_boot、modem 镜像，禁止刷入他人提供的 boot_b，禁止 fastboot flashing lock 与未经确认的 fastboot set_active b。使用本机 IPSW、提取的本机 runtime.dtb、Wi-Fi MAC 与硬件固件，调用 tools/release/assemble.py 在本机合成 boot-ios.img；刷写前先做 preflight，首次部署或更换内核/参数时还必须做 ram-verify 内存临时启动验证。每次写分区、写系统盘、刷引导镜像或切换槽位前，列出设备序列号、目标分区、文件 SHA-256、风险与回滚方法，等我明确确认。不要把本项目当作日常主力系统，不要承诺 App Store 登录/下载或未验证修复。
 ```
 
 ## 2. 准备条件
 
 手机：
 
-- 一加 Ace 6（型号 `PLQ110`，支持 256 GB / 512 GB / 1 TB 全容量版本），bootloader 已解锁，Android 已通过 Magisk / KernelSU 获取 root。
+- 一加 Ace 6（型号 `PLQ110`，支持 256 GB / 512 GB / 1 TB 全容量版本），Bootloader 已解锁，Android 已通过 Magisk / KernelSU 获取 root。
+- 手机当前系统版本/固件必须与合成配方匹配，且不存在 ARB 降级风险；先记录“设置 → 关于本机 → 版本信息”，不要升级或降级后继续套用旧镜像。
 - `/data` 具备足够空闲空间以划出 iOS 分区：系统盘（`darwin`，16 GiB）、数据盘（`darwin_var`，大小自选）及末尾 32 MiB 的 NVRAM 分区（`darwin_nvram`）。
 
 电脑（macOS 或 Linux；Windows 请用 WSL，未验证）：
@@ -100,13 +103,15 @@ python3 tools/release/assemble.py build \
 
 ## 7. 刷前预检与临时验证
 
-划分分区和写入 `boot_b` 前，先校验镜像完整性与 `ace6-backup/` 回滚备份目录，可选执行内存临时启动（不写入任何分区）：
+划分分区和写入 `boot_b` 前，先校验镜像完整性与 `ace6-backup/` 回滚备份目录；首次部署或更换内核/参数时，还必须执行内存临时启动验证（不写入任何分区）：
 
 ```sh
 python3 tools/release/assemble.py flash preflight --image out/boot-ios.img --backup-dir ace6-backup
-# 可选：先在内存里临时启动验证显示与菜单，不刷写 boot_b
+# 首次部署或更换内核/参数时必须先做内存临时启动验证，不刷写 boot_b
 python3 tools/release/assemble.py flash ram-verify --ram-image out/ram-verify.img --sha256 "$RAM_SHA"
 ```
+
+任何一项报错、镜像校验不符或设备未能进入预期界面时立即停止，不要继续写分区或刷机。
 
 ## 8. 划分分区、写入系统盘与建立数据卷
 
@@ -124,5 +129,11 @@ python3 tools/release/assemble.py flash flash-activate \
 
 - **开机进 iOS 26**：开机后屏幕显示启动菜单与 5 秒倒计时，默认进入 B 槽 iOS 26。
 - **切回 Android**：在 5 秒倒计时内按音量键选择 Android 项并按电源键确认，自动切回原 A 槽 Android；或在 B 槽 `xnuloader` 在线时执行 `python3 tools/release/assemble.py flash rollback`（加 `--restore-stock-boot-b` 可同时还原原厂 `boot_b.img`）。
-- **从 Android 切回 iOS**：在 Android root 终端执行 `su -c 'bootctl set-active-boot-slot 1 && reboot'`，或在 Fastboot 下执行 `fastboot set_active b && fastboot reboot`。
-- **安装应用**：Safari 下载解密 `.ipa` / `.tipa` 后通过主屏预装的 TrollStore 安装，已安装应用与设置跨重启保留。
+- **从 Android 切回 iOS**：优先在 B 槽开机菜单选择 iOS；如确需命令行切换槽位，先按 [AGENTS.md](../AGENTS.md) 第 8 节确认风险并取得明确确认。不要在 Fastboot 下直接执行 `fastboot set_active b`，该命令可能触发重启循环。
+- **安装应用**：Safari 下载解密 `.ipa` / `.tipa` 后通过主屏预装的 TrollStore 安装，已安装应用与设置跨重启保留；部分应用可能无法登录，详见[安全须知](safety.md)。
+
+## 10. 已知限制与停止条件
+
+- 本项目不是日常可用系统：没有完整 App Store 登录/下载链路，TrollStore/解密 IPA 可能因签名、Keychain 或 App Attest 无法登录；内置麦克风录音仍待完成。
+- 目前仅在一台 PLQ110 真机上验证；不同批次或不同 ColorOS/固件版本可能不兼容。出现版本不匹配、ARB 不确定、`preflight`/`ram-verify` 失败或备份缺失时立即停止，不要继续写分区或刷机。
+- 更多红线、停止条件与可复制的 AI Agent 强制指令见[安全须知](safety.md)。

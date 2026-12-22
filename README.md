@@ -4,6 +4,14 @@
 
 项目仍在实验阶段，目前仅在一台 PLQ110 真机上验证过，其他批次或机型需要独立核对设备树与固件。
 
+> **高风险提示：动手前先读[安全须知](docs/safety.md)和[体验说明](docs/user-guide.md)。** 本项目不是日常可用系统，不要装到唯一手机或主力机上。
+>
+> - **不要跨固件版本乱刷**：同机型不等于固件通用；不同 ColorOS/固件版本的 `boot`、`init_boot`、`vbmeta`、`dtbo`、`vendor_boot`、`modem` 不得混用，也不要复用他人生成的 `boot_b`。
+> - **ARB 红线**：社区记录显示 PLQ110 从 `ColorOS PLQ110_16.0.5.700(CN01) A.39` 及之后版本启用防回滚（ARB），降级可能直接硬砖；刷前务必复核本机版本与 ARB 状态。
+> - **强制流程**：先备份 `boot_a`/`boot_b`/`vbmeta_b`/GPT，再跑 `preflight` 与 RAM 临时启动验证；每次写分区或刷机前必须明确确认，禁止 `fastboot flashing lock` 与未经确认的 `fastboot set_active b`。
+> - **已知限制**：没有完整的 App Store 登录/下载链路，解密 IPA 可能因签名、Keychain 或 App Attest 无法登录；内置麦克风录音仍待适配，不具备稳定日用能力。
+> - 给 AI Agent 的强制安全指令见[安全须知第 5 节](docs/safety.md#5-给-ai-agent-的强制指令可复制)，分步体验流程与提示词见[体验说明第 1 节](docs/user-guide.md#1-交给-ai-agent)。
+
 ## 1. 当前进展
 
 截至 2026-12-11（已实机验证至 `osmuv54u`），一加 Ace 6 已跑通双系统驻留引导、iOS 26 桌面、前后双摄硬件出图与原生「相机」App 实时预览，相对 K90 已实证功能仅剩最后一项对齐（WCD939x 内置麦克风录音）。
@@ -19,7 +27,7 @@
 | 网络与无线 | WCN7850 PCIe Wi-Fi（支持导入本机出厂 MAC、MLO、联网）与蓝牙扫描（`bt=4`）已打通 |
 | 相机 | 前摄 **Sony IMX471**（`0x0471@0x10`，CSIPHY4 D-PHY，2304×1728@30fps）与后主摄 **Sony IMX906**（`0x0906@0x1a`，CSIPHY5 C-PHY，PM8550VE@8 GPIO 5 SPMI 复位，PM8010M `ldom2/3/5/6/7`，1728×1296@30fps）硬件 RAW10 出帧（零半块丢失）均已跑通；`camera_avtest` 枚举 2 颗内置摄像头（`Back Camera` 55 格式 / `Front Camera` 52 格式），原生「相机」App 实时预览与双摄切换已实机验证通过 |
 | 视频与网页 | H.264 / HEVC 硬件解码（Iris VPU）与 Safari 网页浏览可用 |
-| 安装应用 | 预装 TrollStore，支持安装解密的 `.ipa` / `.tipa` 应用 |
+| 安装应用 | 预装 TrollStore，支持安装解密的 `.ipa` / `.tipa`；部分应用因签名、Keychain 或 App Attest 无法登录，无完整 App Store 登录/下载链路 |
 | 传感器 | ADSP 传感器域（`adspslpi_region` 修正为 `0x05080000`）已上线，接近传感器与加速度计通路对齐 K90 |
 | 电池与温控 | 电池电量/充电状态读取、CPU/GPU 调频与 RTC 同步可用 |
 
